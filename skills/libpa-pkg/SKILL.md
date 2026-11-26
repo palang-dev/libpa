@@ -5,7 +5,7 @@ description: Scaffold, build, differentially test, benchmark, and package a new 
 
 # libpa-pkg
 
-End-to-end procedure for creating, verifying, benchmarking, and packaging a granular `<name>-pa` sub-package (`packages/<name>-pa/`).
+End-to-end procedure for creating, verifying, benchmarking, and packaging a granular `<name>-pa` sub-package (`packages/<name>-pa/`). Also positions each package's `loop-template/` as Tier 3 of the `pa-py` acceleration ladder for complex stateful or early-exit loops beyond single-expression `pa.map`.
 
 > **Prerequisites**: This skill builds on Pa's bundled `pa-coder` language skill. Install `pa-compiler` and load the base skills first so your agent has the full Pa syntax and compiler gate rules:
 > ```bash
