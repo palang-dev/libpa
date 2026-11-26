@@ -8,6 +8,7 @@ version = "0.1.1"
 description = "Native LLVM-compiled Levenshtein edit distance and FNV-1a 64-bit hashing for Python and Pa"
 readme = "README.md"
 license = "MIT"
+authors = [{ name = "Pa Authors" }]
 requires-python = ">=3.10"
 keywords = ["levenshtein", "fuzzy", "edit-distance", "fnv1a", "pa", "llvm", "native"]
 classifiers = [
@@ -21,7 +22,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://palang.dev"
-Repository = "https://github.com/cyyier/libpa"
+Repository = "https://github.com/palang-dev/libpa"
 
 [project.entry-points."pa_lang.libs"]
 levenshtein = "levenshtein_pa:_pa_libs_dir"
