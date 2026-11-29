@@ -52,7 +52,8 @@ packages/<name>-pa/
    - Use only types supported by `pac build --shared` direct CPython `PyInit__native` wrappers:
      - Parameters: scalars (`int`, `uint`, `int32`, `uint8`, `uint32`, `float`, `float32`, `bool`), `str_view`, or `span[<scalar>]` (writable in-place for pre-allocated Python buffers like `array.array` / `bytearray` / NumPy `ndarray`).
      - Returns: any scalar, `void`, or `str_view`.
-   - Validate all buffer lengths and offset bounds before slicing (`span(buf, start, length)`); return `-1` on invalid input so Python raises `ValueError` instead of segfaulting.
+   - Validate all buffer lengths and offset bounds before slicing (`span(buf, start, length)`) using **overflow-safe subtraction**: `start < 0 or length < 0 or start > n or length > n - start` (never `start + length > n`); return `-1` on invalid input so Python raises `ValueError` instead of segfaulting.
+   - Never use raw `alloc`/`free` (`PA_E006`); never roll custom crypto in `.pa` (use `zeroize(mut(buf))` and `ct_eq(a, b)` for sensitive byte buffers; delegate actual encryption/KDFs to audited Python crypto libraries).
 3. **1:1 Python Package & Platform Wheel (`python/<mod>/` + `setup.py`)**
    - Import the compiled extension as `from . import _native` (compiled to `python/<mod>/_native<EXT_SUFFIX>`).
    - Set `requires-python = ">=3.10"` in `pyproject.toml`; `.github/workflows/release.yml` builds across **CPython 3.10, 3.11, 3.12, 3.13, and 3.14** on Linux (`manylinux_2_28`), macOS, and Windows via `cibuildwheel@v3.0.0`.
@@ -106,6 +107,6 @@ If `pac` is in a virtualenv not on `PATH`, set `PA_PAC=/path/to/pac`.
 ## 5. Definition of Done
 
 - [ ] `python tools/build.py check <name>-pa` exits 0 (zero errors/warnings).
-- [ ] `python tools/build.py test <name>-pa` passes pure `.pa` binary test, `loop-template` `.so` E2E test, and all `pytest` differential tests.
+- [ ] `python tools/build.py test <name>-pa` passes pure `.pa` binary test, `loop-template` `.so` E2E test, and all `pytest` differential + adversarial security tests (empty buffers, read-only `bytes` passed to writable `span`, mismatched `dtype`, overlapping/aliased buffers, integer overflow / negative bounds, and `NaN`/`Inf` inputs where floats apply).
 - [ ] `python tools/build.py wheel <name>-pa` produces a platform- & ABI-tagged wheel (`cp3XX-...`, not `py3-none-any`) containing `_native*` and `_pa/*.pa`.
 - [ ] `python benchmarks/bench_<name>.py` runs cleanly with parity verified and real numbers written into `packages/<name>-pa/README.md`.
