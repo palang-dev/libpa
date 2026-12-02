@@ -1,6 +1,39 @@
-# libpa
+<p align="center">
+  <img src="https://raw.githubusercontent.com/palang-dev/pa/main/site/pa-icon-128.png" alt="libpa — Pa Language native packages" width="64" height="64" />
+</p>
 
-Monorepo of native LLVM-compiled `*-pa` acceleration packages for Python hot loops—and zero-dependency static modules for pure [Pa](https://palang.dev) projects.
+<h1 align="center">libpa — Native LLVM Packages for Python &amp; Pa</h1>
+
+<p align="center">
+  Pre-compiled, zero-compiler <code>*-pa</code> PyPI wheels for Python hot loops (up to <strong>530&times;</strong> faster than pure Python, <strong>1.7 MB</strong> standalone Peak RSS) — plus zero-dependency static modules for pure <a href="https://palang.dev/">Pa</a> projects.
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/levenshtein-pa/"><img src="https://img.shields.io/pypi/v/levenshtein-pa?label=levenshtein-pa&style=flat-square&color=C4B5FD&labelColor=111113" alt="levenshtein-pa PyPI" /></a>
+  <a href="https://pypi.org/project/levenshtein-pa/"><img src="https://img.shields.io/pypi/pyversions/levenshtein-pa?style=flat-square&color=52525B&labelColor=111113" alt="Python 3.10-3.14" /></a>
+  <a href="https://github.com/palang-dev/libpa/blob/main/LICENSE"><img src="https://img.shields.io/github/license/palang-dev/libpa?style=flat-square&color=52525B&labelColor=111113" alt="MIT License" /></a>
+  <a href="https://palang.dev/libpa.html"><img src="https://img.shields.io/badge/docs-palang.dev%2Flibpa-C4B5FD?style=flat-square&labelColor=111113" alt="libpa docs" /></a>
+</p>
+
+<p align="center">
+  <a href="https://palang.dev/libpa.html">Package Portal</a> ·
+  <a href="https://palang.dev/">Pa Language</a> ·
+  <a href="https://github.com/palang-dev/pa">Pa Compiler</a> ·
+  <a href="https://palang.dev/quickstart.html">Quickstart</a>
+</p>
+
+---
+
+## Packages
+
+| Package | PyPI Install | Import | Status | Highlights |
+| --- | --- | --- | --- | --- |
+| [**`levenshtein-pa`**](./packages/levenshtein-pa/README.md) | `pip install levenshtein-pa` | `import levenshtein_pa` | **Published (`0.1.1`)** | Wagner–Fischer Levenshtein edit distance + FNV-1a 64-bit hash; **40.5&times;** single-call, **530.0&times;** batch (`loop-template`), **1.7 MB** standalone Peak RSS |
+| `utm-pa` | — | `import utm_pa` | Planned | WGS84 Transverse Mercator lat/lon &harr; UTM batch conversion (`~210&times;`) |
+| `kdtree-pa` | — | `import kdtree_pa` | Planned | Flat AoS 2-D KD-Tree build &amp; nearest-neighbor search |
+| `bm25-pa` | — | `import bm25_pa` | Planned | Contiguous byte-span BM25 scoring &amp; top-k ranking |
+
+---
 
 ## Design Principles
 

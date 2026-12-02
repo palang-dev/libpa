@@ -1,5 +1,12 @@
 # `levenshtein-pa`
 
+[![PyPI version](https://img.shields.io/pypi/v/levenshtein-pa?style=flat-square&color=C4B5FD&labelColor=111113)](https://pypi.org/project/levenshtein-pa/)
+[![Python 3.10-3.14](https://img.shields.io/pypi/pyversions/levenshtein-pa?style=flat-square&color=52525B&labelColor=111113)](https://pypi.org/project/levenshtein-pa/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-52525B?style=flat-square&labelColor=111113)](https://github.com/palang-dev/libpa/blob/main/LICENSE)
+[![Docs](https://img.shields.io/badge/docs-palang.dev%2Flibpa-C4B5FD?style=flat-square&labelColor=111113)](https://palang.dev/libpa.html)
+
+Fast, pre-compiled LLVM native **Levenshtein edit distance**, fuzzy batch filtering (up to **530&times;** faster than pure Python), and **FNV-1a 64-bit hashing** for Python 3.10–3.14+ and [Pa](https://palang.dev/)—zero compiler setup, zero `ctypes` boilerplate, `.pyi` type stubs included.
+
 > **Origin & Attribution**
 > - **Algorithm**: Classic Wagner–Fischer two-row Levenshtein edit distance (1965) & public-domain 64-bit FNV-1a hash specification.
 > - **Implementation**: 100% clean-room implementation from scratch in pure **Pa** (`.pa`) — zero C/C++ boilerplate, zero garbage collection, deterministic stack/RAII memory layout, compiled via LLVM `-O2`.
