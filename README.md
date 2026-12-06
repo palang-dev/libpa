@@ -29,9 +29,9 @@
 | Package | PyPI Install | Import | Status | Highlights |
 | --- | --- | --- | --- | --- |
 | [**`levenshtein-pa`**](./packages/levenshtein-pa/README.md) | `pip install levenshtein-pa` | `import levenshtein_pa` | **Published (`0.1.1`)** | Wagner–Fischer Levenshtein edit distance + FNV-1a 64-bit hash; **40.5&times;** single-call, **530.0&times;** batch (`loop-template`), **1.7 MB** standalone Peak RSS |
-| `utm-pa` | — | `import utm_pa` | Planned | WGS84 Transverse Mercator lat/lon &harr; UTM batch conversion (`~210&times;`) |
-| `kdtree-pa` | — | `import kdtree_pa` | Planned | Flat AoS 2-D KD-Tree build &amp; nearest-neighbor search |
-| `bm25-pa` | — | `import bm25_pa` | Planned | Contiguous byte-span BM25 scoring &amp; top-k ranking |
+| [**`utm-pa`**](./packages/utm-pa/README.md) | `pip install utm-pa` | `import utm_pa` | **Ready (`0.1.0`)** | WGS84 Transverse Mercator lat/lon &harr; UTM projection with Norway/Svalbard exceptions &amp; zero-copy batch arrays; **20.7&times;** batch (`loop-template`), **2.3 MB** standalone Peak RSS |
+| [**`kdtree-pa`**](./packages/kdtree-pa/README.md) | `pip install kdtree-pa` | `import kdtree_pa` | **Ready (`0.1.0`)** | Flat-array 2D/3D spatial KD-Tree (nearest, kNN, radius) with zero pointer chasing; **16.3&times;** single-call, **62.9&times;** batch (`loop-template`), **2.9 MB** standalone Peak RSS |
+| [**`bm25-pa`**](./packages/bm25-pa/README.md) | `pip install bm25-pa` | `import bm25_pa` | **Ready (`0.1.0`)** | Okapi BM25 lexical scoring &amp; min-heap top-K ranking over flat CSR token corpora; **6.4&times;** single-call, **54.8&times;** batch (`loop-template`), **8.2 MB** standalone Peak RSS |
 
 ---
 
@@ -59,13 +59,20 @@ libpa/
 │   │   ├── tests/                 # Pure Pa standalone tests + Python differential tests
 │   │   ├── setup.py               # Platform-tagged wheel builder via `pac build --shared`
 │   │   └── pyproject.toml
-│   └── (planned: utm-pa, kdtree-pa, bm25-pa)
+│   ├── utm-pa/                    # `pip install utm-pa` -> `import utm_pa`
+│   ├── kdtree-pa/                 # `pip install kdtree-pa` -> `import kdtree_pa`
+│   └── bm25-pa/                   # `pip install bm25-pa` -> `import bm25_pa`
 ├── tools/
-│   └── build.py                   # Check, build, test, and wheel one or all packages
+│   ├── build.py                   # Check, build, test, and wheel one or all packages
+│   └── scaffold.py                # One-command <name>-pa package scaffolder (setuptools or pa_lang.pep517)
 ├── skills/
 │   └── libpa-pkg/SKILL.md         # Reusable AI agent skill for scaffolding & verifying new packages
 └── benchmarks/
-    └── bench_levenshtein.py       # Isolated 3-way wall-clock & Peak RSS benchmark
+    ├── _common.py                 # Shared isolated 4-way benchmark & Peak RSS harness
+    ├── bench_levenshtein.py       # Isolated 4-way wall-clock & Peak RSS benchmarks
+    ├── bench_utm.py
+    ├── bench_kdtree.py
+    └── bench_bm25.py
 ```
 
 ## Quickstart

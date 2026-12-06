@@ -15,6 +15,13 @@ End-to-end procedure for creating, verifying, benchmarking, and packaging a gran
 
 ## 1. Required Sub-Package Layout (1:1 `<name>-pa` → `import <name>_pa`)
 
+Start by generating the directory skeleton in one command (saves ~1,500 tokens of boilerplate):
+```bash
+python tools/scaffold.py <name>-pa --description "..."
+# Or with zero setup.py (once pa-compiler>=0.1.4 is on PyPI):
+python tools/scaffold.py <name>-pa --pep517 --description "..."
+```
+
 Choose a clean, generic algorithm or protocol name (`levenshtein-pa`, `utm-pa`, `kdtree-pa`, `bm25-pa` — avoid third-party trademarks). Let `<mod> = <name>_pa`:
 
 ```text
@@ -44,7 +51,7 @@ packages/<name>-pa/
 
 1. **Pure Core (`pa/<core>.pa`)**
    - Zero `@export` and zero Python imports — must compile as a standalone binary with `pac build -I packages/<name>-pa/pa`.
-   - Follow `pa-coder` compiler gates: declare `-> ReturnType` on every function; keep parameters unannotated; functions ≤ 40 lines, cyclomatic complexity ≤ 8 (`PA_E061`), nesting ≤ 3; calls with > 2 args require keyword arguments (`PA_E051`); no negative indexing (`0 <= i < len`).
+   - Follow `pa-coder` compiler gates (no manual line/complexity counting — run `pac check --fix --ai-diagnostic --compact`): declare `-> ReturnType` on every function; keep internal parameters unannotated; Soft Warnings (`PA_W051/W060/W061/W062`: >3 positional args / >50 logical lines / >10 complexity / >3 nesting) and Hard Caps (`PA_E051/E060/E061/E062`: >5 / >90 / >18 / >5); no negative indexing (`0 <= i < len`). Keep input-validation guards in compact helper functions so `pac check` exits with zero warnings.
    - Keep container layouts monomorphic per helper (do not pass `str_view` at one call site and `span[u8]` at another; provide distinct `*_str` / `*_bytes` helpers when needed).
 2. **Thin Binding (`binding/export.pa`)**
    - **`--shared` (`.so` / `.pyd`) is the ONLY default output target** for Python acceleration packages — never leave standalone `.exe` binaries in the package directory (standalone `.pa` tests and the 4th benchmark tier always compile inside temporary directories). On Windows, `pac build --shared` statically links MinGW/winpthread runtimes so the generated `.pyd` is a single self-contained binary with zero extra DLLs.
@@ -59,7 +66,7 @@ packages/<name>-pa/
    - Set `requires-python = ">=3.10"` in `pyproject.toml`; `.github/workflows/release.yml` builds across **CPython 3.10, 3.11, 3.12, 3.13, and 3.14** on Linux (`manylinux_2_28`), macOS, and Windows via `cibuildwheel@v3.0.0`.
    - **Forward-compatible `abi3` wheels (`cp311-abi3`)**: All C-API calls emitted by `pac build --shared` (including `Py_buffer` / `PyObject_GetBuffer` added in PEP 688) are compatible with `Py_LIMITED_API = 0x030B0000` (`pac build --shared --abi3`). Once `pa-compiler` with `--abi3` is published, packages can emit a single `cp311-abi3` wheel per OS covering Python 3.11+ (3.11, 3.12, 3.13, 3.14, 3.15+) alongside a regular `cp310-cp310` wheel for 3.10.
    - Provide complete `__init__.pyi` stubs, `py.typed`, and `_pa_libs_dir()` registered under `[project.entry-points."pa_lang.libs"]` so `pip install <name>-pa` works for both Python `import <mod>` and pure Pa static imports.
-   - `setup.py` overrides `Distribution.has_ext_modules = lambda self: True` so wheels get exact `cp3XX-<platform>` (or `cp311-abi3-<platform>`) tags (never `py3-none-any`), and copies `pa/` into `<mod>/_pa/` inside the wheel.
+   - `setup.py` overrides `Distribution.has_ext_modules = lambda self: True` so wheels get exact `cp3XX-<platform>` (or `cp311-abi3-<platform>`) tags (never `py3-none-any`), removes any stale local `_native*` binaries from `build_lib` before compiling, and copies `pa/` into `<mod>/_pa/` inside the wheel.
 4. **Custom Batch Loop Template (`loop-template/custom_batch.pa`)**
    - Pre-wire zero-copy inputs (`span[...]`), upfront offset/length validation, and pre-allocated writable output `span[...]` buffers.
    - Clearly delimit the editable region with:
@@ -90,7 +97,7 @@ If `pac` is in a virtualenv not on `PATH`, set `PA_PAC=/path/to/pac`.
 
 ## 4. Isolated 4-Way Benchmark & Sub-Package README
 
-1. Add `benchmarks/bench_<name>.py` following `benchmarks/bench_levenshtein.py`:
+1. Edit the generated `benchmarks/bench_<name>.py` (uses shared helpers from `benchmarks/_common.py`: `compile_bench_targets`, `run_py_worker`, `run_pure_pa_binary`, `print_4way_table`):
    - Compare all **4 runtime tiers** on the exact same workload:
      1. **Pure Python (`for` loop)** — `CPython`
      2. **`<name>-pa` single-call** — `CPython + .so`
