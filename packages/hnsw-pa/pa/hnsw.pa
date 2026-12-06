@@ -37,63 +37,50 @@ def _all_finite_f32(arr, start, count) -> bool:
 
 
 def _vec_inv_norm(arr, start, dim) -> float:
-    acc = 0.0
-    for i in range(dim):
-        v = float(arr[start + i])
-        acc = acc + v * v
+    s = span(arr, start, dim)
+    acc = dot(s, s)
     if acc <= 0.0:
         return 0.0
     return 1.0 / sqrt(acc)
 
 
 def _dist_query_node(q, q_off, q_inv, vectors, inv_norms, nid, dim, metric) -> float:
-    base = nid * dim
+    qs = span(q, q_off, dim)
+    vs = span(vectors, nid * dim, dim)
     if metric == 0:
-        acc = 0.0
-        for i in range(dim):
-            d = float(q[q_off + i]) - float(vectors[base + i])
-            acc = acc + d * d
-        return acc
-    dot = 0.0
-    for i in range(dim):
-        dot = dot + float(q[q_off + i]) * float(vectors[base + i])
+        return l2_sq(qs, vs)
+    d = dot(qs, vs)
     if metric == 1:
         vn = float(inv_norms[nid])
         if q_inv == 0.0 or vn == 0.0:
             return 1.0
-        c = dot * q_inv * vn
+        c = d * q_inv * vn
         if c > 1.0:
             c = 1.0
         elif c < -1.0:
             c = -1.0
         return 1.0 - c
-    return -dot
+    return -d
 
 
 def _dist_nodes(u, v, vectors, inv_norms, dim, metric) -> float:
-    ub = u * dim
-    vb = v * dim
+    us = span(vectors, u * dim, dim)
+    vs = span(vectors, v * dim, dim)
     if metric == 0:
-        acc = 0.0
-        for i in range(dim):
-            d = float(vectors[ub + i]) - float(vectors[vb + i])
-            acc = acc + d * d
-        return acc
-    dot = 0.0
-    for i in range(dim):
-        dot = dot + float(vectors[ub + i]) * float(vectors[vb + i])
+        return l2_sq(us, vs)
+    d = dot(us, vs)
     if metric == 1:
         un = float(inv_norms[u])
         vn = float(inv_norms[v])
         if un == 0.0 or vn == 0.0:
             return 1.0
-        c = dot * un * vn
+        c = d * un * vn
         if c > 1.0:
             c = 1.0
         elif c < -1.0:
             c = -1.0
         return 1.0 - c
-    return -dot
+    return -d
 
 
 # --- Min-heap (smallest dist at index 0) & Max-heap (largest dist at index 0) ---

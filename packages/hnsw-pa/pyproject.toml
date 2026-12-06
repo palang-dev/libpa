@@ -1,5 +1,5 @@
 [build-system]
-requires = ["pa-compiler>=0.1.5"]
+requires = ["pa-compiler>=0.1.6"]
 build-backend = "pa_lang.pep517"
 
 [project]
