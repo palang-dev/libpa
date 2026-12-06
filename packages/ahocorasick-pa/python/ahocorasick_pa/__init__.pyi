@@ -1,0 +1,29 @@
+from array import array
+from pathlib import Path
+from typing import Iterable, NamedTuple, Sequence
+
+__version__: str
+
+class Match(NamedTuple):
+    start: int
+    end: int
+    pattern_id: int
+
+class Automaton:
+    def __init__(self, patterns: Iterable[bytes | bytearray | memoryview | str]) -> None: ...
+    @property
+    def n_states(self) -> int: ...
+    @property
+    def n_patterns(self) -> int: ...
+    def count(self, text: bytes | bytearray | memoryview | str) -> int: ...
+    def find_first(self, text: bytes | bytearray | memoryview | str) -> Match | None: ...
+    def find_all(self, text: bytes | bytearray | memoryview | str) -> list[Match]: ...
+    def count_batch_buffers(
+        self,
+        corpus: bytes | bytearray | memoryview,
+        doc_offsets: array,
+        out_counts: array | None = None,
+    ) -> array: ...
+    def count_batch(self, docs: Sequence[bytes | bytearray | memoryview | str]) -> list[int]: ...
+
+def pa_lib_dir() -> Path: ...

@@ -32,6 +32,11 @@
 | [**`utm-pa`**](./packages/utm-pa/README.md) | `pip install utm-pa` | `import utm_pa` | **Ready (`0.1.0`)** | WGS84 Transverse Mercator lat/lon &harr; UTM projection with Norway/Svalbard exceptions &amp; zero-copy batch arrays; **20.7&times;** batch (`loop-template`), **2.3 MB** standalone Peak RSS |
 | [**`kdtree-pa`**](./packages/kdtree-pa/README.md) | `pip install kdtree-pa` | `import kdtree_pa` | **Ready (`0.1.0`)** | Flat-array 2D/3D spatial KD-Tree (nearest, kNN, radius) with zero pointer chasing; **16.3&times;** single-call, **62.9&times;** batch (`loop-template`), **2.9 MB** standalone Peak RSS |
 | [**`bm25-pa`**](./packages/bm25-pa/README.md) | `pip install bm25-pa` | `import bm25_pa` | **Ready (`0.1.0`)** | Okapi BM25 lexical scoring &amp; min-heap top-K ranking over flat CSR token corpora; **6.4&times;** single-call, **54.8&times;** batch (`loop-template`), **8.2 MB** standalone Peak RSS |
+| [**`dtw-pa`**](./packages/dtw-pa/README.md) | `pip install dtw-pa` | `import dtw_pa` | **Ready (`0.1.0`)** | 1D Dynamic Time Warping with Sakoe–Chiba band, LB_Keogh pruning &amp; early abandoning (`pa_lang.pep517`); **21.1&times;** single-call, **84.0&times;** batch, **2.7 MB** standalone Peak RSS |
+| [**`ahocorasick-pa`**](./packages/ahocorasick-pa/README.md) | `pip install ahocorasick-pa` | `import ahocorasick_pa` | **Ready (`0.1.0`)** | Flat-array Aho–Corasick multi-pattern DFA matcher (`pa_lang.pep517`); **10.1&times;** single-call, **48.7&times;** batch, **2.9 MB** standalone Peak RSS |
+| [**`fft-pa`**](./packages/fft-pa/README.md) | `pip install fft-pa` | `import fft_pa` | **Ready (`0.1.0`)** | Iterative Radix-2 Cooley–Tukey FFT/IFFT, Hann windowing &amp; batch STFT (`pa_lang.pep517`); **8.1&times;** single-call, **74.7&times;** batch, **3.6 MB** standalone Peak RSS |
+| [**`bloom-pa`**](./packages/bloom-pa/README.md) | `pip install bloom-pa` | `import bloom_pa` | **Ready (`0.1.0`)** | Bloom Filter, HyperLogLog &amp; Count-Min Sketch over flat zero-copy buffers (`pa_lang.pep517`); **75.5&times;** batch, **81.6&times;** pure Pa (**2.2 MB** Peak RSS) |
+| [**`geohash-pa`**](./packages/geohash-pa/README.md) | `pip install geohash-pa` | `import geohash_pa` | **Ready (`0.1.0`)** | WGS84 Base32 Geohash encode/decode, 8-neighbors &amp; zero-copy batch ops (`pa_lang.pep517`); **17.0&times;** batch, **2.9 MB** standalone Peak RSS |
 
 ---
 
@@ -61,7 +66,12 @@ libpa/
 │   │   └── pyproject.toml
 │   ├── utm-pa/                    # `pip install utm-pa` -> `import utm_pa`
 │   ├── kdtree-pa/                 # `pip install kdtree-pa` -> `import kdtree_pa`
-│   └── bm25-pa/                   # `pip install bm25-pa` -> `import bm25_pa`
+│   ├── bm25-pa/                   # `pip install bm25-pa` -> `import bm25_pa`
+│   ├── dtw-pa/                    # `pip install dtw-pa` -> `import dtw_pa` (zero-setup.py PEP 517)
+│   ├── ahocorasick-pa/            # `pip install ahocorasick-pa` -> `import ahocorasick_pa`
+│   ├── fft-pa/                    # `pip install fft-pa` -> `import fft_pa`
+│   ├── bloom-pa/                  # `pip install bloom-pa` -> `import bloom_pa`
+│   └── geohash-pa/                # `pip install geohash-pa` -> `import geohash_pa`
 ├── tools/
 │   ├── build.py                   # Check, build, test, and wheel one or all packages
 │   └── scaffold.py                # One-command <name>-pa package scaffolder (setuptools or pa_lang.pep517)
@@ -72,7 +82,12 @@ libpa/
     ├── bench_levenshtein.py       # Isolated 4-way wall-clock & Peak RSS benchmarks
     ├── bench_utm.py
     ├── bench_kdtree.py
-    └── bench_bm25.py
+    ├── bench_bm25.py
+    ├── bench_dtw.py
+    ├── bench_ahocorasick.py
+    ├── bench_fft.py
+    ├── bench_bloom.py
+    └── bench_geohash.py
 ```
 
 ## Quickstart

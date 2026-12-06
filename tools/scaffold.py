@@ -67,7 +67,7 @@ include = ["{mod}*"]
 
 def _pyproject_pep517(pkg: str, core: str, mod: str, desc: str) -> str:
     return f'''[build-system]
-requires = ["pa-compiler>=0.1.4"]
+requires = ["pa-compiler>=0.1.5"]
 build-backend = "pa_lang.pep517"
 
 [project]

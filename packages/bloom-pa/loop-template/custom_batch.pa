@@ -1,0 +1,48 @@
+# Custom batch-loop template for bloom-pa.
+# Zero-copy In/Out buffers are wired; edit ONLY the marked loop body below,
+# then compile with:
+#   pac build --shared --mode prod -I ../pa custom_batch.pa -o custom_batch.so
+from bloom import bloom_add, bloom_contains
+
+
+def _offsets_ok(offsets, n_items, total_len) -> bool:
+    if len(offsets) != n_items + 1:
+        return False
+    for i in range(n_items):
+        s = offsets[i]
+        e = offsets[i + 1]
+        if s < 0 or e < s or e > total_len:
+            return False
+    return True
+
+
+# Zero-copy streaming deduplication filter:
+# Checks each key against the Bloom filter; novel keys are inserted and their indices emitted.
+@export
+def dedup_stream_keys(
+    bits: span[u8],
+    n_bits: int,
+    n_hashes: int,
+    keys: span[u8],
+    offsets: span[int],
+    out_novel_indices: span[int],
+) -> int:
+    n_keys = len(out_novel_indices)
+    if n_bits <= 0 or n_hashes <= 0 or len(bits) < ((n_bits + 7) >> 3):
+        return -1
+    if not _offsets_ok(offsets=offsets, n_items=n_keys, total_len=len(keys)):
+        return -1
+
+    novel = 0
+
+    # === BEGIN USER LOOP BODY (edit dedup / secondary sketch / tagging logic freely) ===
+    for i in range(n_keys):
+        s = offsets[i]
+        k = span(keys, s, offsets[i + 1] - s)
+        if bloom_contains(bits=bits, n_bits=n_bits, n_hashes=n_hashes, key=k) == 0:
+            bloom_add(bits=mut(bits), n_bits=n_bits, n_hashes=n_hashes, key=k)
+            out_novel_indices[novel] = i
+            novel += 1
+    # === END USER LOOP BODY ===
+
+    return novel

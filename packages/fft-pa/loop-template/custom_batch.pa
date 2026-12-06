@@ -1,0 +1,59 @@
+# Custom batch-loop template for fft-pa.
+# Zero-copy In/Out buffers are wired; edit ONLY the marked loop body below,
+# then compile with:
+#   pac build --shared --mode prod -I ../pa custom_batch.pa -o custom_batch.so
+from fft import fft_inplace, is_power_of_two, peak_frequency_bin
+
+
+def _peak_in_band(pk, min_bin, max_bin, min_magnitude) -> bool:
+    if not pk.valid or pk.magnitude < min_magnitude:
+        return False
+    return pk.bin_index >= min_bin and pk.bin_index <= max_bin
+
+
+# Zero-copy batch spectral anomaly detector: finds frames whose peak bin is in [min_bin, max_bin]
+# and whose peak magnitude >= min_magnitude. Returns matching frame count or -1 on error.
+@export
+def detect_tonal_frames(
+    signals: span[float],
+    n_frames: int,
+    frame_size: int,
+    min_bin: int,
+    max_bin: int,
+    min_magnitude: float,
+    out_frame_indices: span[int],
+    out_peak_bins: span[int],
+    out_peak_mags: span[float],
+) -> int:
+    if n_frames <= 0 or not is_power_of_two(frame_size):
+        return -1
+    if len(signals) != n_frames * frame_size:
+        return -1
+    if len(out_frame_indices) != n_frames or len(out_peak_bins) != n_frames or len(out_peak_mags) != n_frames:
+        return -1
+    if min_bin < 0 or max_bin < min_bin or not isfinite(min_magnitude):
+        return -1
+
+    re_buf = [0.0] * frame_size
+    im_buf = [0.0] * frame_size
+    re_s = span(re_buf, 0, frame_size)
+    im_s = span(im_buf, 0, frame_size)
+    hits = 0
+
+    # === BEGIN USER LOOP BODY (edit windowing / band energy / threshold logic freely) ===
+    for f in range(n_frames):
+        base = f * frame_size
+        for i in range(frame_size):
+            re_s[i] = signals[base + i]
+            im_s[i] = 0.0
+        if fft_inplace(re=mut(re_s), im=mut(im_s), inverse=False) < 0:
+            return -1
+        pk = peak_frequency_bin(re=re_s, im=im_s)
+        if _peak_in_band(pk=pk, min_bin=min_bin, max_bin=max_bin, min_magnitude=min_magnitude):
+            out_frame_indices[hits] = f
+            out_peak_bins[hits] = pk.bin_index
+            out_peak_mags[hits] = pk.magnitude
+            hits += 1
+    # === END USER LOOP BODY ===
+
+    return hits

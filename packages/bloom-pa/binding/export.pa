@@ -1,0 +1,90 @@
+# Python binding layer for bloom-pa — ONLY @export wrappers over pa/bloom.pa.
+from bloom import (
+    BloomStats,
+    bloom_add,
+    bloom_add_batch,
+    bloom_contains,
+    bloom_contains_batch,
+    bloom_stats,
+    cms_add,
+    cms_add_batch,
+    cms_estimate,
+    hll_add,
+    hll_add_batch,
+    hll_count,
+)
+
+
+@export
+def bloom_add_export(bits: span[u8], n_bits: int, n_hashes: int, key: span[u8]) -> int:
+    return bloom_add(bits=mut(bits), n_bits=n_bits, n_hashes=n_hashes, key=key)
+
+
+@export
+def bloom_contains_export(bits: span[u8], n_bits: int, n_hashes: int, key: span[u8]) -> int:
+    return bloom_contains(bits=bits, n_bits=n_bits, n_hashes=n_hashes, key=key)
+
+
+@export
+def bloom_add_batch_export(
+    bits: span[u8],
+    n_bits: int,
+    n_hashes: int,
+    keys: span[u8],
+    offsets: span[int],
+) -> int:
+    return bloom_add_batch(bits=mut(bits), n_bits=n_bits, n_hashes=n_hashes, keys=keys, offsets=offsets)
+
+
+@export
+def bloom_contains_batch_export(
+    bits: span[u8],
+    n_bits: int,
+    n_hashes: int,
+    keys: span[u8],
+    offsets: span[int],
+    out_flags: span[u8],
+) -> int:
+    return bloom_contains_batch(
+        bits=bits,
+        n_bits=n_bits,
+        n_hashes=n_hashes,
+        keys=keys,
+        offsets=offsets,
+        out_flags=mut(out_flags),
+    )
+
+
+@export
+def bloom_stats_export(bits: span[u8], n_bits: int) -> BloomStats:
+    return bloom_stats(bits=bits, n_bits=n_bits)
+
+
+@export
+def hll_add_export(regs: span[u8], p: int, key: span[u8]) -> int:
+    return hll_add(regs=mut(regs), p=p, key=key)
+
+
+@export
+def hll_add_batch_export(regs: span[u8], p: int, keys: span[u8], offsets: span[int]) -> int:
+    return hll_add_batch(regs=mut(regs), p=p, keys=keys, offsets=offsets)
+
+
+@export
+def hll_count_export(regs: span[u8], p: int) -> float:
+    return hll_count(regs=regs, p=p)
+
+
+@export
+def cms_add_export(table: span[int], width: int, depth: int, key: span[u8], delta: int) -> int:
+    return cms_add(table=mut(table), width=width, depth=depth, key=key, delta=delta)
+
+
+@export
+def cms_add_batch_export(table: span[int], width: int, depth: int, keys: span[u8], offsets: span[int]) -> int:
+    return cms_add_batch(table=mut(table), width=width, depth=depth, keys=keys, offsets=offsets)
+
+
+@export
+def cms_estimate_export(table: span[int], width: int, depth: int, key: span[u8]) -> int:
+    return cms_estimate(table=table, width=width, depth=depth, key=key)

@@ -1,0 +1,46 @@
+# Python binding layer for geohash-pa — ONLY @export wrappers over pa/geohash.pa.
+from geohash import (
+    GeohashBox,
+    geohash_decode,
+    geohash_decode_batch,
+    geohash_encode,
+    geohash_encode_batch,
+    geohash_neighbor,
+)
+
+
+@export
+def encode_into(lat: float, lon: float, precision: int, out_bytes: span[u8]) -> int:
+    return geohash_encode(lat=lat, lon=lon, precision=precision, out_bytes=mut(out_bytes))
+
+
+@export
+def decode_bytes(code: span[u8]) -> GeohashBox:
+    return geohash_decode(code=code)
+
+
+@export
+def neighbor_into(code: span[u8], dlat: int, dlon: int, out_bytes: span[u8]) -> int:
+    return geohash_neighbor(code=code, dlat=dlat, dlon=dlon, out_bytes=mut(out_bytes))
+
+
+@export
+def encode_batch_into(lats: span[float], lons: span[float], precision: int, out_bytes: span[u8]) -> int:
+    return geohash_encode_batch(lats=lats, lons=lons, precision=precision, out_bytes=mut(out_bytes))
+
+
+@export
+def decode_batch_into(
+    codes: span[u8],
+    n_codes: int,
+    precision: int,
+    out_lats: span[float],
+    out_lons: span[float],
+) -> int:
+    return geohash_decode_batch(
+        codes=codes,
+        n_codes=n_codes,
+        precision=precision,
+        out_lats=mut(out_lats),
+        out_lons=mut(out_lons),
+    )

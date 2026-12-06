@@ -1,0 +1,46 @@
+# Python binding layer for fft-pa — ONLY @export wrappers over pa/fft.pa.
+from fft import (
+    PeakBin,
+    fft_batch_magnitude,
+    fft_inplace,
+    hann_window,
+    magnitude_spectrum,
+    peak_frequency_bin,
+)
+
+
+@export
+def fft_inplace_export(re: span[float], im: span[float], inverse: bool) -> int:
+    return fft_inplace(re=mut(re), im=mut(im), inverse=inverse)
+
+
+@export
+def hann_window_export(signal: span[float], out: span[float]) -> int:
+    return hann_window(signal=signal, out=mut(out))
+
+
+@export
+def magnitude_spectrum_export(re: span[float], im: span[float], out_mag: span[float]) -> int:
+    return magnitude_spectrum(re=re, im=im, out_mag=mut(out_mag))
+
+
+@export
+def peak_frequency_bin_export(re: span[float], im: span[float]) -> PeakBin:
+    return peak_frequency_bin(re=re, im=im)
+
+
+@export
+def fft_batch_magnitude_export(
+    signals: span[float],
+    n_frames: int,
+    frame_size: int,
+    apply_hann: bool,
+    out_mags: span[float],
+) -> int:
+    return fft_batch_magnitude(
+        signals=signals,
+        n_frames=n_frames,
+        frame_size=frame_size,
+        apply_hann=apply_hann,
+        out_mags=mut(out_mags),
+    )

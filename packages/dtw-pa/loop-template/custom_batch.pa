@@ -1,0 +1,73 @@
+# Custom batch-loop template for dtw-pa.
+# Zero-copy In/Out buffers are wired; edit ONLY the marked loop body below,
+# then compile with:
+#   pac build --shared --mode prod -I ../pa custom_batch.pa -o custom_batch.so
+from dtw import dtw_sq_early, lb_keogh_envelope, lb_keogh_sq
+
+
+def _all_finite(arr) -> bool:
+    for i in range(len(arr)):
+        if not isfinite(arr[i]):
+            return False
+    return True
+
+
+def _offsets_ok(offsets, n_series, total_len) -> bool:
+    if len(offsets) != n_series + 1:
+        return False
+    for i in range(n_series):
+        s = offsets[i]
+        e = offsets[i + 1]
+        if s < 0 or e <= s or e > total_len:
+            return False
+    return True
+
+
+# Zero-copy batch time-series similarity filter with LB_Keogh pruning + early-abandoning DTW.
+# Writes matching (series_index, dtw_dist) within max_dist; returns match count or -1 on error.
+@export
+def filter_similar_series(
+    query: span[float],
+    corpus: span[float],
+    offsets: span[int],
+    window: int,
+    max_dist: float,
+    out_indices: span[int],
+    out_dists: span[float],
+) -> int:
+    n_series = len(out_indices)
+    qlen = len(query)
+    if qlen == 0 or len(out_dists) != n_series or not isfinite(max_dist) or max_dist < 0.0:
+        return -1
+    if not _all_finite(query) or not _all_finite(corpus):
+        return -1
+    if not _offsets_ok(offsets=offsets, n_series=n_series, total_len=len(corpus)):
+        return -1
+
+    use_lb = window >= 0
+    upper = [0.0] * qlen
+    lower = [0.0] * qlen
+    if use_lb:
+        lb_keogh_envelope(query=query, window=window, out_upper=mut(upper), out_lower=mut(lower))
+    upper_s = span(upper, 0, qlen)
+    lower_s = span(lower, 0, qlen)
+
+    max_d2 = max_dist * max_dist
+    hits = 0
+
+    # === BEGIN USER LOOP BODY (edit pruning / scoring / threshold logic freely) ===
+    for i in range(n_series):
+        s = offsets[i]
+        clen = offsets[i + 1] - s
+        cand = span(corpus, s, clen)
+        if use_lb and clen == qlen:
+            if lb_keogh_sq(cand=cand, upper=upper_s, lower=lower_s) > max_d2:
+                continue
+        sq = dtw_sq_early(a=query, b=cand, window=window, max_cost2=max_d2)
+        if sq <= max_d2:
+            out_indices[hits] = i
+            out_dists[hits] = sqrt(sq)
+            hits += 1
+    # === END USER LOOP BODY ===
+
+    return hits

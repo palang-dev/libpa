@@ -1,0 +1,189 @@
+# Pure Pa iterative Radix-2 Cooley-Tukey FFT / IFFT, windowing, and spectral analysis.
+# Zero @export, zero Python runtime dependency.
+
+@struct
+class PeakBin:
+    bin_index: int
+    magnitude: float
+    valid: bool
+
+
+def is_power_of_two(n) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _all_finite(arr) -> bool:
+    for i in range(len(arr)):
+        if not isfinite(arr[i]):
+            return False
+    return True
+
+
+def _bit_reverse(re, im, n) -> None:
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j >= bit:
+            j = j - bit
+            bit = bit >> 1
+        j = j + bit
+        if i < j:
+            re[i], re[j] = re[j], re[i]
+            im[i], im[j] = im[j], im[i]
+
+
+def _fill_twiddles(n, inverse, tw_re, tw_im) -> None:
+    half_n = n >> 1
+    sign = 1.0 if inverse else -1.0
+    step = sign * 6.283185307179586476925286766559 / float(n)
+    for k in range(half_n):
+        ang = step * float(k)
+        tw_re[k] = cos(ang)
+        tw_im[k] = sin(ang)
+
+
+def _fft_core_with_twiddles(re, im, n, tw_re, tw_im, inverse) -> None:
+    _bit_reverse(re=mut(re), im=mut(im), n=n)
+    size = 2
+    while size <= n:
+        half = size >> 1
+        stride = n // size
+        start = 0
+        while start < n:
+            for k in range(half):
+                tw_idx = k * stride
+                wr = tw_re[tw_idx]
+                wi = tw_im[tw_idx]
+                u = start + k
+                v = u + half
+                tr = wr * re[v] - wi * im[v]
+                ti = wr * im[v] + wi * re[v]
+                re[v] = re[u] - tr
+                im[v] = im[u] - ti
+                re[u] = re[u] + tr
+                im[u] = im[u] + ti
+            start += size
+        size = size << 1
+    if inverse:
+        inv_n = 1.0 / float(n)
+        for i in range(n):
+            re[i] = re[i] * inv_n
+            im[i] = im[i] * inv_n
+
+
+# In-place Radix-2 FFT (inverse=False) or IFFT (inverse=True). Returns n or -1 on invalid input.
+def fft_inplace(re, im, inverse) -> int:
+    n = len(re)
+    if len(im) != n or not is_power_of_two(n):
+        return -1
+    if not _all_finite(re) or not _all_finite(im):
+        return -1
+    if n == 1:
+        return 1
+    half_n = n >> 1
+    tw_re = [0.0] * half_n
+    tw_im = [0.0] * half_n
+    _fill_twiddles(n=n, inverse=inverse, tw_re=mut(tw_re), tw_im=mut(tw_im))
+    _fft_core_with_twiddles(
+        re=mut(re),
+        im=mut(im),
+        n=n,
+        tw_re=span(tw_re, 0, half_n),
+        tw_im=span(tw_im, 0, half_n),
+        inverse=inverse,
+    )
+    return n
+
+
+# Apply Hann window to signal into out. Returns n or -1 on invalid input.
+def hann_window(signal, out) -> int:
+    n = len(signal)
+    if n == 0 or len(out) != n or not _all_finite(signal):
+        return -1
+    if n == 1:
+        out[0] = signal[0]
+        return 1
+    scale = 6.283185307179586476925286766559 / float(n - 1)
+    for i in range(n):
+        w = 0.5 * (1.0 - cos(scale * float(i)))
+        out[i] = signal[i] * w
+    return n
+
+
+# Compute magnitude spectrum sqrt(re^2 + im^2). Supports one-sided (n//2 + 1) or full (n) output.
+def magnitude_spectrum(re, im, out_mag) -> int:
+    n = len(re)
+    out_n = len(out_mag)
+    if n == 0 or len(im) != n:
+        return -1
+    if out_n != n and out_n != (n // 2) + 1:
+        return -1
+    if not _all_finite(re) or not _all_finite(im):
+        return -1
+    for i in range(out_n):
+        r = re[i]
+        m = im[i]
+        out_mag[i] = sqrt(r * r + m * m)
+    return out_n
+
+
+# Find peak frequency bin in one-sided spectrum [0 .. n//2] of a complex FFT output.
+def peak_frequency_bin(re, im) -> PeakBin:
+    n = len(re)
+    if n == 0 or len(im) != n or not _all_finite(re) or not _all_finite(im):
+        return PeakBin(bin_index=-1, magnitude=0.0, valid=False)
+    limit = (n // 2) + 1
+    best_idx = 0
+    best_sq = re[0] * re[0] + im[0] * im[0]
+    for i in range(1, limit):
+        sq = re[i] * re[i] + im[i] * im[i]
+        if sq > best_sq:
+            best_sq = sq
+            best_idx = i
+    return PeakBin(bin_index=best_idx, magnitude=sqrt(best_sq), valid=True)
+
+
+def _fill_hann_weights(frame_size, apply_hann, win) -> None:
+    if not apply_hann or frame_size <= 1:
+        return
+    scale = 6.283185307179586476925286766559 / float(frame_size - 1)
+    for i in range(frame_size):
+        win[i] = 0.5 * (1.0 - cos(scale * float(i)))
+
+
+# Zero-copy batch real-signal FFT magnitude (STFT / multi-frame spectrum).
+# Precomputes twiddle factors and optional Hann window once across all n_frames.
+def fft_batch_magnitude(signals, n_frames, frame_size, apply_hann, out_mags) -> int:
+    if n_frames <= 0 or not is_power_of_two(frame_size):
+        return -1
+    bins = (frame_size >> 1) + 1
+    if len(signals) != n_frames * frame_size or len(out_mags) != n_frames * bins or not _all_finite(signals):
+        return -1
+
+    half_n = frame_size >> 1
+    tw_len = max(1, half_n)
+    tw_re = [0.0] * tw_len
+    tw_im = [0.0] * tw_len
+    if half_n > 0:
+        _fill_twiddles(n=frame_size, inverse=False, tw_re=mut(tw_re), tw_im=mut(tw_im))
+    win = [1.0] * frame_size
+    _fill_hann_weights(frame_size=frame_size, apply_hann=apply_hann, win=mut(win))
+
+    re = [0.0] * frame_size
+    im = [0.0] * frame_size
+    re_s = span(re, 0, frame_size)
+    im_s = span(im, 0, frame_size)
+    tw_re_s = span(tw_re, 0, tw_len)
+    tw_im_s = span(tw_im, 0, tw_len)
+
+    for f in range(n_frames):
+        in_base = f * frame_size
+        for i in range(frame_size):
+            re_s[i] = signals[in_base + i] * win[i]
+            im_s[i] = 0.0
+        if frame_size > 1:
+            _fft_core_with_twiddles(re=mut(re_s), im=mut(im_s), n=frame_size, tw_re=tw_re_s, tw_im=tw_im_s, inverse=False)
+        out_base = f * bins
+        for k in range(bins):
+            out_mags[out_base + k] = sqrt(re_s[k] * re_s[k] + im_s[k] * im_s[k])
+    return n_frames

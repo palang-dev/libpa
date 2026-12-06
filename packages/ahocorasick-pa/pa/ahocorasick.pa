@@ -1,0 +1,217 @@
+# Pure Pa byte-level Aho-Corasick multi-pattern matcher (flat-array DFA).
+# Zero @export, zero Python runtime dependency.
+
+@struct
+class MatchHit:
+    start: int
+    end: int
+    pattern_id: int
+    found: bool
+
+
+def _offsets_valid(offsets, n_items, total_len, allow_empty) -> bool:
+    if n_items < 0 or len(offsets) != n_items + 1:
+        return False
+    for i in range(n_items):
+        s = offsets[i]
+        e = offsets[i + 1]
+        if s < 0 or e > total_len:
+            return False
+        if allow_empty:
+            if e < s:
+                return False
+        else:
+            if e <= s:
+                return False
+    return True
+
+
+def _insert_patterns(patterns, offsets, n_patterns, next_table, out_count, out_head, out_pat, out_len, out_link) -> int:
+    n_states = 1
+    for pid in range(n_patterns):
+        s = offsets[pid]
+        e = offsets[pid + 1]
+        cur = 0
+        for pos in range(s, e):
+            b = int(patterns[pos])
+            idx = cur * 256 + b
+            nxt = next_table[idx]
+            if nxt == 0:
+                nxt = n_states
+                next_table[idx] = nxt
+                n_states += 1
+            cur = nxt
+        out_pat[pid] = pid
+        out_len[pid] = e - s
+        out_link[pid] = out_head[cur]
+        out_head[cur] = pid
+        out_count[cur] = out_count[cur] + 1
+    return n_states
+
+
+def _append_output_chain(state, fail_head, out_head, out_link) -> None:
+    if fail_head == -1:
+        return
+    if out_head[state] == -1:
+        out_head[state] = fail_head
+        return
+    tail = out_head[state]
+    while out_link[tail] != -1:
+        tail = out_link[tail]
+    out_link[tail] = fail_head
+
+
+def _complete_dfa_bfs(n_states, next_table, out_count, out_head, out_link) -> None:
+    fail = [0] * n_states
+    queue = [0] * n_states
+    q_head = 0
+    q_tail = 0
+
+    for c in range(256):
+        nxt = next_table[c]
+        if nxt != 0:
+            fail[nxt] = 0
+            queue[q_tail] = nxt
+            q_tail += 1
+
+    while q_head < q_tail:
+        u = queue[q_head]
+        q_head += 1
+        fu = fail[u]
+        out_count[u] = out_count[u] + out_count[fu]
+        fail_head = out_head[fu]
+        _append_output_chain(state=u, fail_head=fail_head, out_head=mut(out_head), out_link=mut(out_link))
+        u_base = u * 256
+        f_base = fu * 256
+        for c in range(256):
+            v = next_table[u_base + c]
+            if v != 0:
+                fail[v] = next_table[f_base + c]
+                queue[q_tail] = v
+                q_tail += 1
+            else:
+                next_table[u_base + c] = next_table[f_base + c]
+
+
+# Build a completed Aho-Corasick DFA from CSR byte patterns.
+# Returns actual n_states (> 0) or -1 on invalid inputs / insufficient buffer capacity.
+def ac_build(patterns, offsets, next_table, out_count, out_head, out_pat, out_len, out_link) -> int:
+    n_patterns = len(offsets) - 1
+    total_len = len(patterns)
+    if n_patterns <= 0 or total_len <= 0:
+        return -1
+    if not _offsets_valid(offsets=offsets, n_items=n_patterns, total_len=total_len, allow_empty=False):
+        return -1
+    max_states = total_len + 1
+    if len(next_table) < max_states * 256 or len(out_count) < max_states or len(out_head) < max_states:
+        return -1
+    if len(out_pat) < n_patterns or len(out_len) < n_patterns or len(out_link) < n_patterns:
+        return -1
+
+    for i in range(max_states * 256):
+        next_table[i] = 0
+    for i in range(max_states):
+        out_count[i] = 0
+        out_head[i] = -1
+
+    n_states = _insert_patterns(
+        patterns=patterns,
+        offsets=offsets,
+        n_patterns=n_patterns,
+        next_table=mut(next_table),
+        out_count=mut(out_count),
+        out_head=mut(out_head),
+        out_pat=mut(out_pat),
+        out_len=mut(out_len),
+        out_link=mut(out_link),
+    )
+    _complete_dfa_bfs(
+        n_states=n_states,
+        next_table=mut(next_table),
+        out_count=mut(out_count),
+        out_head=mut(out_head),
+        out_link=mut(out_link),
+    )
+    return n_states
+
+
+def _automaton_ok(next_table, state_arr, n_states) -> bool:
+    if n_states <= 0:
+        return False
+    if len(next_table) < n_states * 256 or len(state_arr) < n_states:
+        return False
+    return True
+
+
+def ac_count(text, next_table, out_count, n_states) -> int:
+    if not _automaton_ok(next_table=next_table, state_arr=out_count, n_states=n_states):
+        return -1
+    state = 0
+    total = 0
+    n = len(text)
+    for i in range(n):
+        state = next_table[state * 256 + int(text[i])]
+        total += out_count[state]
+    return total
+
+
+def ac_find_first(text, next_table, out_head, out_pat, out_len, n_states) -> MatchHit:
+    if not _automaton_ok(next_table=next_table, state_arr=out_head, n_states=n_states):
+        return MatchHit(start=-1, end=-1, pattern_id=-1, found=False)
+    state = 0
+    n = len(text)
+    n_out = len(out_pat)
+    if len(out_len) != n_out:
+        return MatchHit(start=-1, end=-1, pattern_id=-1, found=False)
+    for i in range(n):
+        state = next_table[state * 256 + int(text[i])]
+        head = out_head[state]
+        if head >= 0 and head < n_out:
+            end_pos = i + 1
+            plen = out_len[head]
+            return MatchHit(start=end_pos - plen, end=end_pos, pattern_id=out_pat[head], found=True)
+    return MatchHit(start=-1, end=-1, pattern_id=-1, found=False)
+
+
+def ac_find_all(text, next_table, out_head, out_pat, out_len, out_link, n_states, out_starts, out_ends, out_pids) -> int:
+    if not _automaton_ok(next_table=next_table, state_arr=out_head, n_states=n_states):
+        return -1
+    n_out = len(out_pat)
+    cap = len(out_starts)
+    if len(out_len) != n_out or len(out_link) != n_out or len(out_ends) != cap or len(out_pids) != cap:
+        return -1
+    state = 0
+    total = 0
+    n = len(text)
+    for i in range(n):
+        state = next_table[state * 256 + int(text[i])]
+        oid = out_head[state]
+        while oid >= 0:
+            if oid >= n_out:
+                return -1
+            if total < cap:
+                end_pos = i + 1
+                out_starts[total] = end_pos - out_len[oid]
+                out_ends[total] = end_pos
+                out_pids[total] = out_pat[oid]
+            total += 1
+            oid = out_link[oid]
+    return total
+
+
+def ac_count_batch(corpus, doc_offsets, next_table, out_count, n_states, out_counts) -> int:
+    if not _automaton_ok(next_table=next_table, state_arr=out_count, n_states=n_states):
+        return -1
+    n_docs = len(out_counts)
+    if not _offsets_valid(offsets=doc_offsets, n_items=n_docs, total_len=len(corpus), allow_empty=True):
+        return -1
+    for d in range(n_docs):
+        s = doc_offsets[d]
+        e = doc_offsets[d + 1]
+        state = 0
+        cnt = 0
+        for i in range(s, e):
+            state = next_table[state * 256 + int(corpus[i])]
+            cnt += out_count[state]
+        out_counts[d] = cnt
+    return n_docs

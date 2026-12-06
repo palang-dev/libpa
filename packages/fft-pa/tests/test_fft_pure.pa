@@ -1,0 +1,38 @@
+# Pure Pa standalone test for fft-pa.
+from fft import fft_batch_magnitude, fft_inplace, hann_window, magnitude_spectrum, peak_frequency_bin
+
+
+def main() -> int:
+    n = 8
+    re_buf = [0.0] * n
+    im_buf = [0.0] * n
+    re = span(re_buf, 0, n)
+    im = span(im_buf, 0, n)
+    # Pure cosine at bin 2: cos(2*pi*2*k/8)
+    for k in range(n):
+        re[k] = cos(6.283185307179586 * 2.0 * float(k) / float(n))
+    if fft_inplace(re=mut(re), im=mut(im), inverse=False) != n:
+        return 1
+    pk = peak_frequency_bin(re=re, im=im)
+    if not pk.valid or pk.bin_index != 2 or abs(pk.magnitude - 4.0) > 1e-9:
+        return 2
+    if fft_inplace(re=mut(re), im=mut(im), inverse=True) != n:
+        return 3
+    if abs(re[0] - 1.0) > 1e-9 or abs(im[0]) > 1e-9:
+        return 4
+    win_out_buf = [0.0] * n
+    win_out = span(win_out_buf, 0, n)
+    if hann_window(signal=re, out=mut(win_out)) != n:
+        return 5
+    if abs(win_out[0]) > 1e-12:
+        return 6
+    mag_buf = [0.0] * 5
+    mag = span(mag_buf, 0, 5)
+    if magnitude_spectrum(re=re, im=im, out_mag=mut(mag)) != 5:
+        return 7
+    batch_mags_buf = [0.0] * 5
+    batch_mags = span(batch_mags_buf, 0, 5)
+    if fft_batch_magnitude(signals=re, n_frames=1, frame_size=8, apply_hann=False, out_mags=mut(batch_mags)) != 1:
+        return 8
+    print("pure pa fft tests ok")
+    return 0

@@ -1,0 +1,42 @@
+# Custom batch-loop template for geohash-pa.
+# Zero-copy In/Out buffers are wired; edit ONLY the marked loop body below,
+# then compile with:
+#   pac build --shared --mode prod -I ../pa custom_batch.pa -o custom_batch.so
+from geohash import geohash_encode
+
+
+def _prefix_matches(code, prefix, plen) -> bool:
+    for j in range(plen):
+        if code[j] != prefix[j]:
+            return False
+    return True
+
+
+# Zero-copy batch GPS geofence filter: encodes each (lat, lon) at prefix length
+# and writes matching point indices into out_indices. Returns match count or -1.
+@export
+def filter_by_geohash_prefix(
+    lats: span[float],
+    lons: span[float],
+    prefix: span[u8],
+    out_indices: span[int],
+) -> int:
+    n = len(lats)
+    plen = len(prefix)
+    if plen < 1 or plen > 12 or len(lons) != n or len(out_indices) != n:
+        return -1
+
+    tmp_buf = [u8(0)] * plen
+    tmp = span(tmp_buf, 0, plen)
+    hits = 0
+
+    # === BEGIN USER LOOP BODY (edit prefix list / multi-cell / distance filter freely) ===
+    for i in range(n):
+        if geohash_encode(lat=lats[i], lon=lons[i], precision=plen, out_bytes=mut(tmp)) < 0:
+            return -1
+        if _prefix_matches(code=tmp, prefix=prefix, plen=plen):
+            out_indices[hits] = i
+            hits += 1
+    # === END USER LOOP BODY ===
+
+    return hits

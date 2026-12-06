@@ -1,0 +1,25 @@
+# Pure Pa standalone test for geohash-pa.
+from geohash import geohash_decode, geohash_encode, geohash_neighbor
+
+
+def main() -> int:
+    # Known vector: (42.6, -5.6, precision=5) == "ezs42"
+    out_buf = [u8(0)] * 5
+    out = span(out_buf, 0, 5)
+    if geohash_encode(lat=42.6, lon=-5.6, precision=5, out_bytes=mut(out)) != 5:
+        return 1
+    # 'e'=101, 'z'=122, 's'=115, '4'=52, '2'=50
+    if int(out[0]) != 101 or int(out[1]) != 122 or int(out[2]) != 115 or int(out[3]) != 52 or int(out[4]) != 50:
+        return 2
+    box = geohash_decode(code=out)
+    if not box.valid or abs(box.lat - 42.6) > box.lat_err or abs(box.lon - (-5.6)) > box.lon_err:
+        return 3
+    nbr_buf = [u8(0)] * 5
+    nbr = span(nbr_buf, 0, 5)
+    if geohash_neighbor(code=out, dlat=1, dlon=0, out_bytes=mut(nbr)) != 5:
+        return 4
+    nbox = geohash_decode(code=nbr)
+    if not nbox.valid or nbox.lat <= box.lat:
+        return 5
+    print("pure pa geohash tests ok")
+    return 0

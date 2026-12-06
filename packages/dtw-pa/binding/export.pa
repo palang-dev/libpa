@@ -1,0 +1,50 @@
+# Thin @export binding layer for dtw-pa (uses @export scalar @struct return!).
+from dtw import (
+    NearestSeriesHit,
+    dtw_batch,
+    dtw_distance,
+    dtw_nearest_batch,
+    lb_keogh,
+    lb_keogh_envelope,
+)
+
+
+@export
+def dtw_distance_export(a: span[float], b: span[float], window: int) -> float:
+    return dtw_distance(a=a, b=b, window=window)
+
+
+@export
+def lb_keogh_envelope_export(
+    query: span[float],
+    window: int,
+    out_upper: span[float],
+    out_lower: span[float],
+) -> int:
+    return lb_keogh_envelope(query=query, window=window, out_upper=mut(out_upper), out_lower=mut(out_lower))
+
+
+@export
+def lb_keogh_export(cand: span[float], upper: span[float], lower: span[float]) -> float:
+    return lb_keogh(cand=cand, upper=upper, lower=lower)
+
+
+@export
+def dtw_batch_export(
+    query: span[float],
+    corpus: span[float],
+    offsets: span[int],
+    window: int,
+    out_dists: span[float],
+) -> int:
+    return dtw_batch(query=query, corpus=corpus, offsets=offsets, window=window, out_dists=mut(out_dists))
+
+
+@export
+def dtw_nearest_batch_export(
+    query: span[float],
+    corpus: span[float],
+    offsets: span[int],
+    window: int,
+) -> NearestSeriesHit:
+    return dtw_nearest_batch(query=query, corpus=corpus, offsets=offsets, window=window)

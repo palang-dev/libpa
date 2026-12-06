@@ -1,0 +1,38 @@
+# Pure Pa standalone test for bloom-pa.
+from bloom import bloom_add, bloom_contains, bloom_stats, cms_add, cms_estimate, hll_add, hll_count
+
+
+def main() -> int:
+    n_bits = 256
+    n_bytes = 32
+    bits_buf = [u8(0)] * n_bytes
+    bits = span(bits_buf, 0, n_bytes)
+    k1_buf = [u8(102), u8(111), u8(111)]
+    k2_buf = [u8(98), u8(97), u8(114)]
+    k1 = span(k1_buf, 0, 3)
+    k2 = span(k2_buf, 0, 3)
+    if bloom_add(bits=mut(bits), n_bits=n_bits, n_hashes=4, key=k1) != 0:
+        return 1
+    if bloom_contains(bits=bits, n_bits=n_bits, n_hashes=4, key=k1) != 1:
+        return 2
+    st = bloom_stats(bits=bits, n_bits=n_bits)
+    if not st.valid or st.set_bits == 0 or st.total_bits != 256:
+        return 3
+
+    regs_buf = [u8(0)] * 64
+    regs = span(regs_buf, 0, 64)
+    if hll_add(regs=mut(regs), p=6, key=k1) != 0 or hll_add(regs=mut(regs), p=6, key=k2) != 0:
+        return 4
+    est = hll_count(regs=regs, p=6)
+    if est < 1.0 or est > 5.0:
+        return 5
+
+    tbl_buf = [0] * (64 * 3)
+    tbl = span(tbl_buf, 0, 64 * 3)
+    if cms_add(table=mut(tbl), width=64, depth=3, key=k1, delta=7) != 0:
+        return 6
+    if cms_estimate(table=tbl, width=64, depth=3, key=k1) < 7:
+        return 7
+
+    print("pure pa bloom tests ok")
+    return 0

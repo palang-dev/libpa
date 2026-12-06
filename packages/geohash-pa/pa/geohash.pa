@@ -1,0 +1,174 @@
+# Pure Pa WGS84 Base32 Geohash encoder, decoder, neighbor lookup, and batch ops.
+# Zero @export, zero Python runtime dependency.
+
+@struct
+class GeohashBox:
+    lat: float
+    lon: float
+    lat_err: float
+    lon_err: float
+    valid: bool
+
+
+def _encode_b32(v) -> u8:
+    # Alphabet: "0123456789bcdefghjkmnpqrstuvwxyz"
+    if v < 10:
+        return u8(48 + v)
+    if v < 17:
+        return u8(98 + (v - 10))
+    if v < 19:
+        return u8(106 + (v - 17))
+    if v < 21:
+        return u8(109 + (v - 19))
+    return u8(112 + (v - 21))
+
+
+def _decode_b32(ch) -> int:
+    c = int(ch)
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 98 and c <= 104:
+        return 10 + (c - 98)
+    if c >= 106 and c <= 107:
+        return 17 + (c - 106)
+    if c >= 109 and c <= 110:
+        return 19 + (c - 109)
+    if c >= 112 and c <= 122:
+        return 21 + (c - 112)
+    return -1
+
+
+def _coords_valid(lat, lon) -> bool:
+    if not isfinite(lat) or not isfinite(lon):
+        return False
+    return lat >= -90.0 and lat <= 90.0 and lon >= -180.0 and lon <= 180.0
+
+
+def _encode_into_offset(lat, lon, precision, out_bytes, base) -> None:
+    lat_lo = -90.0
+    lat_hi = 90.0
+    lon_lo = -180.0
+    lon_hi = 180.0
+    is_lon = True
+    bit = 0
+    ch = 0
+    written = 0
+    while written < precision:
+        if is_lon:
+            mid = 0.5 * (lon_lo + lon_hi)
+            if lon >= mid:
+                ch = (ch << 1) | 1
+                lon_lo = mid
+            else:
+                ch = ch << 1
+                lon_hi = mid
+        else:
+            mid = 0.5 * (lat_lo + lat_hi)
+            if lat >= mid:
+                ch = (ch << 1) | 1
+                lat_lo = mid
+            else:
+                ch = ch << 1
+                lat_hi = mid
+        is_lon = not is_lon
+        bit += 1
+        if bit == 5:
+            out_bytes[base + written] = _encode_b32(ch)
+            written += 1
+            bit = 0
+            ch = 0
+
+
+# Encode (lat, lon) to Base32 ASCII bytes in out_bytes[0:precision]. Returns precision or -1.
+def geohash_encode(lat, lon, precision, out_bytes) -> int:
+    if precision < 1 or precision > 12 or len(out_bytes) < precision:
+        return -1
+    if not _coords_valid(lat=lat, lon=lon):
+        return -1
+    _encode_into_offset(lat=lat, lon=lon, precision=precision, out_bytes=mut(out_bytes), base=0)
+    return precision
+
+
+def _decode_slice(codes, start, precision) -> GeohashBox:
+    if precision < 1 or precision > 12 or start < 0 or start + precision > len(codes):
+        return GeohashBox(lat=0.0, lon=0.0, lat_err=0.0, lon_err=0.0, valid=False)
+    lat_lo = -90.0
+    lat_hi = 90.0
+    lon_lo = -180.0
+    lon_hi = 180.0
+    is_lon = True
+    for i in range(precision):
+        val = _decode_b32(codes[start + i])
+        if val < 0:
+            return GeohashBox(lat=0.0, lon=0.0, lat_err=0.0, lon_err=0.0, valid=False)
+        for b in range(5):
+            bit_set = (val & (16 >> b)) != 0
+            if is_lon and bit_set:
+                lon_lo = 0.5 * (lon_lo + lon_hi)
+            elif is_lon:
+                lon_hi = 0.5 * (lon_lo + lon_hi)
+            elif bit_set:
+                lat_lo = 0.5 * (lat_lo + lat_hi)
+            else:
+                lat_hi = 0.5 * (lat_lo + lat_hi)
+            is_lon = not is_lon
+    return GeohashBox(
+        lat=0.5 * (lat_lo + lat_hi),
+        lon=0.5 * (lon_lo + lon_hi),
+        lat_err=0.5 * (lat_hi - lat_lo),
+        lon_err=0.5 * (lon_hi - lon_lo),
+        valid=True,
+    )
+
+
+def geohash_decode(code) -> GeohashBox:
+    return _decode_slice(codes=code, start=0, precision=len(code))
+
+
+# Compute neighbor cell in direction (dlat, dlon) where each is in {-1, 0, 1}.
+# Wraps longitude across the antimeridian; returns -1 if latitude crosses poles or inputs invalid.
+def geohash_neighbor(code, dlat, dlon, out_bytes) -> int:
+    precision = len(code)
+    if precision < 1 or precision > 12 or len(out_bytes) < precision:
+        return -1
+    if dlat < -1 or dlat > 1 or dlon < -1 or dlon > 1:
+        return -1
+    box = _decode_slice(codes=code, start=0, precision=precision)
+    if not box.valid:
+        return -1
+    nlat = box.lat + 2.0 * box.lat_err * float(dlat)
+    if nlat > 90.0 or nlat < -90.0:
+        return -1
+    nlon = box.lon + 2.0 * box.lon_err * float(dlon)
+    if nlon > 180.0:
+        nlon = nlon - 360.0
+    elif nlon < -180.0:
+        nlon = nlon + 360.0
+    _encode_into_offset(lat=nlat, lon=nlon, precision=precision, out_bytes=mut(out_bytes), base=0)
+    return precision
+
+
+def geohash_encode_batch(lats, lons, precision, out_bytes) -> int:
+    n = len(lats)
+    if precision < 1 or precision > 12 or len(lons) != n or len(out_bytes) != n * precision:
+        return -1
+    for i in range(n):
+        if not _coords_valid(lat=lats[i], lon=lons[i]):
+            return -1
+    for i in range(n):
+        _encode_into_offset(lat=lats[i], lon=lons[i], precision=precision, out_bytes=mut(out_bytes), base=i * precision)
+    return n
+
+
+def geohash_decode_batch(codes, n_codes, precision, out_lats, out_lons) -> int:
+    if n_codes < 0 or precision < 1 or precision > 12:
+        return -1
+    if len(codes) != n_codes * precision or len(out_lats) != n_codes or len(out_lons) != n_codes:
+        return -1
+    for i in range(n_codes):
+        box = _decode_slice(codes=codes, start=i * precision, precision=precision)
+        if not box.valid:
+            return -1
+        out_lats[i] = box.lat
+        out_lons[i] = box.lon
+    return n_codes

@@ -1,0 +1,52 @@
+# Custom batch-loop template for ahocorasick-pa.
+# Zero-copy In/Out buffers are wired; edit ONLY the marked loop body below,
+# then compile with:
+#   pac build --shared --mode prod -I ../pa custom_batch.pa -o custom_batch.so
+from ahocorasick import ac_count
+
+
+def _offsets_ok(offsets, n_docs, total_len) -> bool:
+    if len(offsets) != n_docs + 1:
+        return False
+    for i in range(n_docs):
+        s = offsets[i]
+        e = offsets[i + 1]
+        if s < 0 or e < s or e > total_len:
+            return False
+    return True
+
+
+# Zero-copy batch document filter: returns indices of documents with at least min_hits matches.
+@export
+def filter_matching_docs(
+    corpus: span[u8],
+    doc_offsets: span[int],
+    next_table: span[int],
+    out_count: span[int],
+    n_states: int,
+    min_hits: int,
+    out_doc_indices: span[int],
+    out_doc_counts: span[int],
+) -> int:
+    n_docs = len(out_doc_indices)
+    if n_states <= 0 or min_hits < 1 or len(out_doc_counts) != n_docs:
+        return -1
+    if len(next_table) < n_states * 256 or len(out_count) < n_states:
+        return -1
+    if not _offsets_ok(offsets=doc_offsets, n_docs=n_docs, total_len=len(corpus)):
+        return -1
+
+    hits = 0
+
+    # === BEGIN USER LOOP BODY (edit threshold / scoring / early-exit logic freely) ===
+    for d in range(n_docs):
+        s = doc_offsets[d]
+        doc = span(corpus, s, doc_offsets[d + 1] - s)
+        cnt = ac_count(text=doc, next_table=next_table, out_count=out_count, n_states=n_states)
+        if cnt >= min_hits:
+            out_doc_indices[hits] = d
+            out_doc_counts[hits] = cnt
+            hits += 1
+    # === END USER LOOP BODY ===
+
+    return hits

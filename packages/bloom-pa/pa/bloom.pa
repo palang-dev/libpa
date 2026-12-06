@@ -1,0 +1,244 @@
+# Pure Pa probabilistic data structures: Bloom Filter, HyperLogLog, and Count-Min Sketch.
+# Zero @export, zero Python runtime dependency.
+
+@struct
+class HashPair:
+    h1: int
+    h2: int
+
+
+@struct
+class BloomStats:
+    set_bits: int
+    total_bits: int
+    fill_ratio: float
+    valid: bool
+
+
+def _offsets_valid(offsets, n_items, total_len) -> bool:
+    if n_items < 0 or len(offsets) != n_items + 1:
+        return False
+    for i in range(n_items):
+        s = offsets[i]
+        e = offsets[i + 1]
+        if s < 0 or e < s or e > total_len:
+            return False
+    return True
+
+
+# Two independent 62-bit non-negative hashes over data[start:end] (portable across Pa & Python).
+def _hash_slice(data, start, end) -> HashPair:
+    mask62 = 4611686018427387903
+    h1 = 2166136261
+    h2 = 3735928559
+    for i in range(start, end):
+        b = int(data[i])
+        h1 = ((h1 ^ b) * 1099511628211) & mask62
+        h2 = ((h2 ^ (b + 17)) * 6364136223846793005 + 1442695040888963407) & mask62
+    h1 = ((h1 ^ (h1 >> 30)) * 2654435761) & mask62
+    h1 = h1 ^ (h1 >> 27)
+    h2 = ((h2 ^ (h2 >> 29)) * 2246822519) & mask62
+    h2 = (h2 ^ (h2 >> 28)) | 1
+    return HashPair(h1=h1, h2=h2)
+
+
+def _bloom_ok(bits, n_bits, n_hashes) -> bool:
+    if n_bits <= 0 or n_hashes <= 0:
+        return False
+    need_bytes = (n_bits + 7) >> 3
+    return len(bits) >= need_bytes
+
+
+def _bloom_add_slice(bits, n_bits, n_hashes, data, start, end) -> None:
+    mask62 = 4611686018427387903
+    hp = _hash_slice(data=data, start=start, end=end)
+    cur = hp.h1
+    for _ in range(n_hashes):
+        bit_idx = cur % n_bits
+        byte_idx = bit_idx >> 3
+        mask = 1 << (bit_idx & 7)
+        bits[byte_idx] = u8(int(bits[byte_idx]) | mask)
+        cur = (cur + hp.h2) & mask62
+
+
+def _bloom_check_slice(bits, n_bits, n_hashes, data, start, end) -> int:
+    mask62 = 4611686018427387903
+    hp = _hash_slice(data=data, start=start, end=end)
+    cur = hp.h1
+    for _ in range(n_hashes):
+        bit_idx = cur % n_bits
+        byte_idx = bit_idx >> 3
+        mask = 1 << (bit_idx & 7)
+        if (int(bits[byte_idx]) & mask) == 0:
+            return 0
+        cur = (cur + hp.h2) & mask62
+    return 1
+
+
+def bloom_add(bits, n_bits, n_hashes, key) -> int:
+    if not _bloom_ok(bits=bits, n_bits=n_bits, n_hashes=n_hashes):
+        return -1
+    _bloom_add_slice(bits=mut(bits), n_bits=n_bits, n_hashes=n_hashes, data=key, start=0, end=len(key))
+    return 0
+
+
+def bloom_contains(bits, n_bits, n_hashes, key) -> int:
+    if not _bloom_ok(bits=bits, n_bits=n_bits, n_hashes=n_hashes):
+        return -1
+    return _bloom_check_slice(bits=bits, n_bits=n_bits, n_hashes=n_hashes, data=key, start=0, end=len(key))
+
+
+def bloom_add_batch(bits, n_bits, n_hashes, keys, offsets) -> int:
+    if not _bloom_ok(bits=bits, n_bits=n_bits, n_hashes=n_hashes):
+        return -1
+    n_keys = len(offsets) - 1
+    if not _offsets_valid(offsets=offsets, n_items=n_keys, total_len=len(keys)):
+        return -1
+    for i in range(n_keys):
+        _bloom_add_slice(bits=mut(bits), n_bits=n_bits, n_hashes=n_hashes, data=keys, start=offsets[i], end=offsets[i + 1])
+    return n_keys
+
+
+def bloom_contains_batch(bits, n_bits, n_hashes, keys, offsets, out_flags) -> int:
+    if not _bloom_ok(bits=bits, n_bits=n_bits, n_hashes=n_hashes):
+        return -1
+    n_keys = len(out_flags)
+    if not _offsets_valid(offsets=offsets, n_items=n_keys, total_len=len(keys)):
+        return -1
+    for i in range(n_keys):
+        out_flags[i] = u8(_bloom_check_slice(bits=bits, n_bits=n_bits, n_hashes=n_hashes, data=keys, start=offsets[i], end=offsets[i + 1]))
+    return n_keys
+
+
+def bloom_stats(bits, n_bits) -> BloomStats:
+    if n_bits <= 0 or len(bits) < ((n_bits + 7) >> 3):
+        return BloomStats(set_bits=0, total_bits=0, fill_ratio=0.0, valid=False)
+    set_cnt = 0
+    full_bytes = n_bits >> 3
+    for i in range(full_bytes):
+        v = int(bits[i])
+        while v != 0:
+            v = v & (v - 1)
+            set_cnt += 1
+    rem = n_bits & 7
+    if rem > 0:
+        v = int(bits[full_bytes]) & ((1 << rem) - 1)
+        while v != 0:
+            v = v & (v - 1)
+            set_cnt += 1
+    return BloomStats(set_bits=set_cnt, total_bits=n_bits, fill_ratio=float(set_cnt) / float(n_bits), valid=True)
+
+
+# --- HyperLogLog (precision p in [4, 16], 2^p byte registers) ---
+
+def _hll_add_slice(regs, p, data, start, end) -> None:
+    hp = _hash_slice(data=data, start=start, end=end)
+    h = hp.h1 & 1152921504606846975
+    rem_bits = 60 - p
+    idx = h >> rem_bits
+    w = h & ((1 << rem_bits) - 1)
+    rho = 1
+    bit = 1 << (rem_bits - 1)
+    while bit > 0 and (w & bit) == 0:
+        rho += 1
+        bit = bit >> 1
+    if rho > int(regs[idx]):
+        regs[idx] = u8(rho)
+
+
+def hll_add(regs, p, key) -> int:
+    if p < 4 or p > 16 or len(regs) != (1 << p):
+        return -1
+    _hll_add_slice(regs=mut(regs), p=p, data=key, start=0, end=len(key))
+    return 0
+
+
+def hll_add_batch(regs, p, keys, offsets) -> int:
+    if p < 4 or p > 16 or len(regs) != (1 << p):
+        return -1
+    n_keys = len(offsets) - 1
+    if not _offsets_valid(offsets=offsets, n_items=n_keys, total_len=len(keys)):
+        return -1
+    for i in range(n_keys):
+        _hll_add_slice(regs=mut(regs), p=p, data=keys, start=offsets[i], end=offsets[i + 1])
+    return n_keys
+
+
+def _hll_alpha(m) -> float:
+    if m == 16:
+        return 0.673
+    if m == 32:
+        return 0.697
+    if m == 64:
+        return 0.709
+    return 0.7213 / (1.0 + 1.079 / float(m))
+
+
+def hll_count(regs, p) -> float:
+    if p < 4 or p > 16 or len(regs) != (1 << p):
+        return -1.0
+    m = 1 << p
+    inv_sum = 0.0
+    zeros = 0
+    for i in range(m):
+        r = int(regs[i])
+        if r == 0:
+            zeros += 1
+            inv_sum = inv_sum + 1.0
+        else:
+            inv_sum = inv_sum + (1.0 / float(1 << r))
+    raw = _hll_alpha(m) * float(m) * float(m) / inv_sum
+    if raw <= 2.5 * float(m) and zeros > 0:
+        return float(m) * log(float(m) / float(zeros))
+    return raw
+
+
+# --- Count-Min Sketch (depth * width int64 counters) ---
+
+def _cms_ok(table, width, depth) -> bool:
+    return width > 0 and depth > 0 and len(table) == width * depth
+
+
+def _cms_add_slice(table, width, depth, data, start, end, delta) -> None:
+    mask62 = 4611686018427387903
+    hp = _hash_slice(data=data, start=start, end=end)
+    cur = hp.h1
+    for d in range(depth):
+        col = cur % width
+        idx = d * width + col
+        table[idx] = table[idx] + delta
+        cur = (cur + hp.h2) & mask62
+
+
+def cms_add(table, width, depth, key, delta) -> int:
+    if not _cms_ok(table=table, width=width, depth=depth) or delta < 0:
+        return -1
+    _cms_add_slice(table=mut(table), width=width, depth=depth, data=key, start=0, end=len(key), delta=delta)
+    return 0
+
+
+def cms_add_batch(table, width, depth, keys, offsets) -> int:
+    if not _cms_ok(table=table, width=width, depth=depth):
+        return -1
+    n_keys = len(offsets) - 1
+    if not _offsets_valid(offsets=offsets, n_items=n_keys, total_len=len(keys)):
+        return -1
+    for i in range(n_keys):
+        _cms_add_slice(table=mut(table), width=width, depth=depth, data=keys, start=offsets[i], end=offsets[i + 1], delta=1)
+    return n_keys
+
+
+def cms_estimate(table, width, depth, key) -> int:
+    if not _cms_ok(table=table, width=width, depth=depth):
+        return -1
+    mask62 = 4611686018427387903
+    hp = _hash_slice(data=key, start=0, end=len(key))
+    cur = hp.h1
+    best = table[cur % width]
+    cur = (cur + hp.h2) & mask62
+    for d in range(1, depth):
+        v = table[d * width + (cur % width)]
+        if v < best:
+            best = v
+        cur = (cur + hp.h2) & mask62
+    return best

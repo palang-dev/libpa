@@ -1,0 +1,41 @@
+[build-system]
+requires = ["pa-compiler>=0.1.5"]
+build-backend = "pa_lang.pep517"
+
+[project]
+name = "dtw-pa"
+version = "0.1.0"
+description = "Fast native LLVM-compiled 1D Dynamic Time Warping (DTW), Sakoe-Chiba band, LB_Keogh pruning, and batch time-series search for Python & Pa"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Pa Authors" }]
+requires-python = ">=3.10"
+keywords = ["dtw", "pa", "pa-lang", "llvm", "native-extension", "zero-copy", "abi3"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://palang.dev/libpa.html"
+Documentation = "https://palang.dev/libpa.html"
+Repository = "https://github.com/palang-dev/libpa"
+Issues = "https://github.com/palang-dev/libpa/issues"
+Compiler = "https://github.com/palang-dev/pa"
+
+[project.entry-points."pa_lang.libs"]
+dtw = "dtw_pa:_pa_libs_dir"
+
+[tool.pa]
+module = "dtw_pa"
+binding = "binding/export.pa"
+pa-dir = "pa"

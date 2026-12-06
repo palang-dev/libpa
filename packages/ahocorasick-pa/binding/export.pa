@@ -1,0 +1,95 @@
+# Python binding layer for ahocorasick-pa — ONLY @export wrappers over pa/ahocorasick.pa.
+from ahocorasick import MatchHit, ac_build, ac_count, ac_count_batch, ac_find_all, ac_find_first
+
+
+@export
+def build_automaton(
+    patterns: span[u8],
+    offsets: span[int],
+    next_table: span[int],
+    out_count: span[int],
+    out_head: span[int],
+    out_pat: span[int],
+    out_len: span[int],
+    out_link: span[int],
+) -> int:
+    return ac_build(
+        patterns=patterns,
+        offsets=offsets,
+        next_table=mut(next_table),
+        out_count=mut(out_count),
+        out_head=mut(out_head),
+        out_pat=mut(out_pat),
+        out_len=mut(out_len),
+        out_link=mut(out_link),
+    )
+
+
+@export
+def count_matches(text: span[u8], next_table: span[int], out_count: span[int], n_states: int) -> int:
+    return ac_count(text=text, next_table=next_table, out_count=out_count, n_states=n_states)
+
+
+@export
+def find_first(
+    text: span[u8],
+    next_table: span[int],
+    out_head: span[int],
+    out_pat: span[int],
+    out_len: span[int],
+    n_states: int,
+) -> MatchHit:
+    return ac_find_first(
+        text=text,
+        next_table=next_table,
+        out_head=out_head,
+        out_pat=out_pat,
+        out_len=out_len,
+        n_states=n_states,
+    )
+
+
+@export
+def find_all_into(
+    text: span[u8],
+    next_table: span[int],
+    out_head: span[int],
+    out_pat: span[int],
+    out_len: span[int],
+    out_link: span[int],
+    n_states: int,
+    out_starts: span[int],
+    out_ends: span[int],
+    out_pids: span[int],
+) -> int:
+    return ac_find_all(
+        text=text,
+        next_table=next_table,
+        out_head=out_head,
+        out_pat=out_pat,
+        out_len=out_len,
+        out_link=out_link,
+        n_states=n_states,
+        out_starts=mut(out_starts),
+        out_ends=mut(out_ends),
+        out_pids=mut(out_pids),
+    )
+
+
+@export
+def count_batch_into(
+    corpus: span[u8],
+    doc_offsets: span[int],
+    next_table: span[int],
+    out_count: span[int],
+    n_states: int,
+    out_counts: span[int],
+) -> int:
+    return ac_count_batch(
+        corpus=corpus,
+        doc_offsets=doc_offsets,
+        next_table=next_table,
+        out_count=out_count,
+        n_states=n_states,
+        out_counts=mut(out_counts),
+    )

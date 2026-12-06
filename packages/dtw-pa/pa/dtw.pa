@@ -1,0 +1,175 @@
+# Pure Pa 1D Dynamic Time Warping (DTW) with Sakoe-Chiba band, LB_Keogh, and early abandoning.
+# Zero @export, zero Python runtime dependency.
+
+@struct
+class NearestSeriesHit:
+    index: int
+    dist: float
+    valid: bool
+
+
+def _all_finite(arr) -> bool:
+    for i in range(len(arr)):
+        if not isfinite(arr[i]):
+            return False
+    return True
+
+
+def _csr_valid(offsets, n_series, total_len) -> bool:
+    if n_series < 0 or len(offsets) != n_series + 1:
+        return False
+    for i in range(n_series):
+        s = offsets[i]
+        e = offsets[i + 1]
+        if s < 0 or e < s or e > total_len:
+            return False
+    return True
+
+
+def _effective_window(n, m, window) -> int:
+    if window < 0:
+        return max(n, m)
+    diff = abs(n - m)
+    return max(window, diff)
+
+
+# Two-row O(m) DTW squared distance with Sakoe-Chiba band and early abandoning at max_cost2.
+def dtw_sq_early(a, b, window, max_cost2) -> float:
+    n = len(a)
+    m = len(b)
+    if n <= 0 or m <= 0:
+        return -1.0
+    w = _effective_window(n=n, m=m, window=window)
+    inf = 1e308
+    prev = [inf] * (m + 1)
+    curr = [inf] * (m + 1)
+    prev[0] = 0.0
+
+    for i in range(1, n + 1):
+        j_lo = max(1, i - w)
+        j_hi = min(m, i + w)
+        curr[j_lo - 1] = inf
+        ai = a[i - 1]
+        row_min = inf
+        for j in range(j_lo, j_hi + 1):
+            d = ai - b[j - 1]
+            best = min(prev[j], min(curr[j - 1], prev[j - 1]))
+            val = d * d + best
+            curr[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > max_cost2:
+            return inf
+        if j_hi < m:
+            curr[j_hi + 1] = inf
+        for j in range(j_lo - 1, j_hi + 1):
+            prev[j] = curr[j]
+        prev[0] = inf
+    return prev[m]
+
+
+def dtw_distance(a, b, window) -> float:
+    if len(a) == 0 or len(b) == 0 or not _all_finite(a) or not _all_finite(b):
+        return -1.0
+    sq = dtw_sq_early(a=a, b=b, window=window, max_cost2=1e308)
+    if sq < 0.0:
+        return -1.0
+    return sqrt(sq)
+
+
+def lb_keogh_envelope(query, window, out_upper, out_lower) -> int:
+    n = len(query)
+    if n == 0 or window < 0 or len(out_upper) != n or len(out_lower) != n or not _all_finite(query):
+        return -1
+    for i in range(n):
+        lo = max(0, i - window)
+        hi = min(n - 1, i + window)
+        u = query[lo]
+        l = u
+        for j in range(lo + 1, hi + 1):
+            v = query[j]
+            if v > u:
+                u = v
+            if v < l:
+                l = v
+        out_upper[i] = u
+        out_lower[i] = l
+    return n
+
+
+def lb_keogh_sq(cand, upper, lower) -> float:
+    n = len(cand)
+    if n == 0 or len(upper) != n or len(lower) != n:
+        return -1.0
+    acc = 0.0
+    for i in range(n):
+        v = cand[i]
+        if v > upper[i]:
+            d = v - upper[i]
+            acc = acc + d * d
+        elif v < lower[i]:
+            d = lower[i] - v
+            acc = acc + d * d
+    return acc
+
+
+def lb_keogh(cand, upper, lower) -> float:
+    if not _all_finite(cand) or not _all_finite(upper) or not _all_finite(lower):
+        return -1.0
+    sq = lb_keogh_sq(cand=cand, upper=upper, lower=lower)
+    if sq < 0.0:
+        return -1.0
+    return sqrt(sq)
+
+
+def dtw_batch(query, corpus, offsets, window, out_dists) -> int:
+    n_series = len(out_dists)
+    if len(query) == 0 or not _all_finite(query) or not _all_finite(corpus):
+        return -1
+    if not _csr_valid(offsets=offsets, n_series=n_series, total_len=len(corpus)):
+        return -1
+    for i in range(n_series):
+        s = offsets[i]
+        e = offsets[i + 1]
+        if e == s:
+            return -1
+        cand = span(corpus, s, e - s)
+        sq = dtw_sq_early(a=query, b=cand, window=window, max_cost2=1e308)
+        out_dists[i] = sqrt(sq)
+    return n_series
+
+
+# Zero-copy nearest-series search using LB_Keogh lower bound + early-abandoning DTW.
+def dtw_nearest_batch(query, corpus, offsets, window) -> NearestSeriesHit:
+    qlen = len(query)
+    n_series = len(offsets) - 1
+    if qlen == 0 or n_series <= 0 or not _all_finite(query) or not _all_finite(corpus):
+        return NearestSeriesHit(index=-1, dist=0.0, valid=False)
+    if not _csr_valid(offsets=offsets, n_series=n_series, total_len=len(corpus)):
+        return NearestSeriesHit(index=-1, dist=0.0, valid=False)
+
+    use_lb = window >= 0
+    upper = [0.0] * qlen
+    lower = [0.0] * qlen
+    if use_lb:
+        lb_keogh_envelope(query=query, window=window, out_upper=mut(upper), out_lower=mut(lower))
+    upper_s = span(upper, 0, qlen)
+    lower_s = span(lower, 0, qlen)
+
+    best_idx = -1
+    best_sq = 1e308
+    for i in range(n_series):
+        s = offsets[i]
+        e = offsets[i + 1]
+        clen = e - s
+        if clen <= 0:
+            return NearestSeriesHit(index=-1, dist=0.0, valid=False)
+        cand = span(corpus, s, clen)
+        if use_lb and clen == qlen:
+            if lb_keogh_sq(cand=cand, upper=upper_s, lower=lower_s) >= best_sq:
+                continue
+        sq = dtw_sq_early(a=query, b=cand, window=window, max_cost2=best_sq)
+        if sq < best_sq:
+            best_sq = sq
+            best_idx = i
+    return NearestSeriesHit(index=best_idx, dist=sqrt(best_sq), valid=True)

@@ -58,7 +58,7 @@ jobs:
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
-          CIBW_BEFORE_BUILD: "pip install setuptools wheel pa-compiler"
+          CIBW_BEFORE_BUILD: "pip install setuptools wheel tomli pa-compiler"
           CIBW_TEST_REQUIRES: "pytest pa-compiler"
           CIBW_TEST_COMMAND: "pytest {package}/tests"
           CIBW_BUILD_VERBOSITY: 3

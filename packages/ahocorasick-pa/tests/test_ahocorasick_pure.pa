@@ -1,0 +1,59 @@
+# Pure Pa standalone test for ahocorasick-pa.
+from ahocorasick import ac_build, ac_count, ac_count_batch, ac_find_all, ac_find_first
+
+
+def _check_scan(txt, nt, oc, oh, op, ol, olk, n_states) -> int:
+    if ac_count(text=txt, next_table=nt, out_count=oc, n_states=n_states) != 3:
+        return 2
+    first = ac_find_first(text=txt, next_table=nt, out_head=oh, out_pat=op, out_len=ol, n_states=n_states)
+    if not first.found or first.end != 4:
+        return 3
+    cap = 4
+    starts = [0] * cap
+    ends = [0] * cap
+    pids = [0] * cap
+    got = ac_find_all(
+        text=txt, next_table=nt, out_head=oh, out_pat=op, out_len=ol, out_link=olk,
+        n_states=n_states, out_starts=mut(starts), out_ends=mut(ends), out_pids=mut(pids),
+    )
+    if got != 3:
+        return 4
+    doc_offs_buf = [0, 6, 6]
+    n_docs = 2
+    batch_out = [0] * n_docs
+    if ac_count_batch(corpus=txt, doc_offsets=span(doc_offs_buf, 0, 3), next_table=nt, out_count=oc, n_states=n_states, out_counts=mut(batch_out)) != 2:
+        return 5
+    if batch_out[0] != 3 or batch_out[1] != 0:
+        return 6
+    return 0
+
+
+def main() -> int:
+    pats_buf = [u8(104), u8(101), u8(115), u8(104), u8(101), u8(104), u8(105), u8(115), u8(104), u8(101), u8(114), u8(115)]
+    offs_buf = [0, 2, 5, 8, 12]
+    max_states = 13
+    n_pats = 4
+    next_tbl = [0] * (max_states * 256)
+    out_cnt = [0] * max_states
+    out_head = [-1] * max_states
+    out_pat = [0] * n_pats
+    out_len = [0] * n_pats
+    out_link = [-1] * n_pats
+    n_states = ac_build(
+        patterns=span(pats_buf, 0, 12), offsets=span(offs_buf, 0, 5),
+        next_table=mut(next_tbl), out_count=mut(out_cnt), out_head=mut(out_head),
+        out_pat=mut(out_pat), out_len=mut(out_len), out_link=mut(out_link),
+    )
+    if n_states <= 0:
+        return 1
+    txt_buf = [u8(117), u8(115), u8(104), u8(101), u8(114), u8(115)]
+    rc = _check_scan(
+        txt=span(txt_buf, 0, 6), nt=span(next_tbl, 0, n_states * 256),
+        oc=span(out_cnt, 0, n_states), oh=span(out_head, 0, n_states),
+        op=span(out_pat, 0, n_pats), ol=span(out_len, 0, n_pats), olk=span(out_link, 0, n_pats),
+        n_states=n_states,
+    )
+    if rc != 0:
+        return rc
+    print("pure pa ahocorasick tests ok")
+    return 0
