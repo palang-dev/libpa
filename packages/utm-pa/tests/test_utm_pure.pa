@@ -1,0 +1,42 @@
+# Pure Pa standalone test for utm-pa (compiled without Python runtime).
+from utm import from_latlon_point, lat_to_band_index, latlon_to_zone, to_latlon_point
+
+
+def _approx(a, b, tol) -> bool:
+    d = a - b
+    if d < 0.0:
+        d = -d
+    return d <= tol
+
+
+def _check_roundtrip(lat, lon, want_zone, want_north) -> int:
+    pt = from_latlon_point(lat=lat, lon=lon, force_zone=0)
+    if not pt.valid or pt.zone != want_zone or pt.northern != want_north:
+        return 1
+    ll = to_latlon_point(
+        easting=pt.easting,
+        northing=pt.northing,
+        zone=pt.zone,
+        northern=pt.northern,
+        strict=True,
+    )
+    if not ll.valid:
+        return 2
+    if not _approx(a=ll.lat, b=lat, tol=1e-7) or not _approx(a=ll.lon, b=lon, tol=1e-7):
+        return 3
+    return 0
+
+
+def main() -> int:
+    if _check_roundtrip(lat=35.6812, lon=139.7671, want_zone=54, want_north=True) != 0:
+        return 1
+    if _check_roundtrip(lat=-33.8688, lon=151.2093, want_zone=56, want_north=False) != 0:
+        return 2
+    if latlon_to_zone(60.39, 5.32) != 32:
+        return 3
+    if latlon_to_zone(78.22, 15.63) != 33:
+        return 4
+    if lat_to_band_index(35.6812) != 14:
+        return 5
+    print("pure pa utm tests ok")
+    return 0

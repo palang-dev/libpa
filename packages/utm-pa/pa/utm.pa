@@ -1,0 +1,232 @@
+# Pure Pa WGS84 Transverse Mercator (UTM) projection primitives.
+# Zero @export, zero Python runtime dependency — safe for static standalone builds.
+# Standard USGS Bulletin 1532 (Snyder, 1987) WGS84 series formulas.
+
+@struct
+class UtmPoint:
+    easting: float
+    northing: float
+    zone: int
+    northern: bool
+    valid: bool
+
+
+@struct
+class LatLon:
+    lat: float
+    lon: float
+    valid: bool
+
+
+def _wrap_pi(rad) -> float:
+    pi = 3.14159265358979323846
+    two_pi = 6.28318530717958647692
+    return rad - floor((rad + pi) / two_pi) * two_pi
+
+
+def _wrap_deg(deg) -> float:
+    return deg - floor((deg + 180.0) / 360.0) * 360.0
+
+
+def _latlon_in_bounds(lat, lon) -> bool:
+    if not isfinite(lat) or not isfinite(lon):
+        return False
+    return -80.0 <= lat <= 84.0 and -180.0 <= lon <= 180.0
+
+
+def _svalbard_zone(lon) -> int:
+    if lon < 9.0:
+        return 31
+    if lon < 21.0:
+        return 33
+    if lon < 33.0:
+        return 35
+    if lon < 42.0:
+        return 37
+    return 0
+
+
+def latlon_to_zone(lat, lon) -> int:
+    if not _latlon_in_bounds(lat, lon):
+        return 0
+    if 56.0 <= lat < 64.0 and 3.0 <= lon < 12.0:
+        return 32
+    if 72.0 <= lat <= 84.0 and lon >= 0.0:
+        sv = _svalbard_zone(lon)
+        if sv > 0:
+            return sv
+    z = int(floor((lon + 180.0) / 6.0)) + 1
+    return max(1, min(60, z))
+
+
+def lat_to_band_index(lat) -> int:
+    if not isfinite(lat) or lat < -80.0 or lat > 84.0:
+        return -1
+    if lat >= 72.0:
+        return 19
+    idx = int(floor((lat + 80.0) / 8.0))
+    return max(0, min(19, idx))
+
+
+def _meridional_arc(lat_rad) -> float:
+    r = 6378137.0
+    m1 = 0.9983242984527954
+    m2 = 0.002514607060518705
+    m3 = 2.6390465943376213e-06
+    m4 = 3.4180460865957874e-09
+    return r * (
+        m1 * lat_rad
+        - m2 * sin(2.0 * lat_rad)
+        + m3 * sin(4.0 * lat_rad)
+        - m4 * sin(6.0 * lat_rad)
+    )
+
+
+def _footpoint_lat(mu) -> float:
+    p2 = 0.0025188265843976896
+    p3 = 3.700949035620495e-06
+    p4 = 7.4477702699758786e-09
+    p5 = 1.7035993218996267e-11
+    return (
+        mu
+        + p2 * sin(2.0 * mu)
+        + p3 * sin(4.0 * mu)
+        + p4 * sin(6.0 * mu)
+        + p5 * sin(8.0 * mu)
+    )
+
+
+def _invalid_utm() -> UtmPoint:
+    return UtmPoint(easting=0.0, northing=0.0, zone=0, northern=True, valid=False)
+
+
+def _invalid_latlon() -> LatLon:
+    return LatLon(lat=0.0, lon=0.0, valid=False)
+
+
+def _utm_inputs_ok(easting, northing, zone, strict) -> bool:
+    if not isfinite(easting) or not isfinite(northing):
+        return False
+    if zone < 1 or zone > 60:
+        return False
+    if strict:
+        if easting < 100000.0 or easting >= 1000000.0:
+            return False
+        if northing < 0.0 or northing > 10000000.0:
+            return False
+    return True
+
+
+def _resolve_zone(lat, lon, force_zone) -> int:
+    if force_zone == 0:
+        return latlon_to_zone(lat, lon)
+    if force_zone < 1 or force_zone > 60:
+        return 0
+    return force_zone
+
+
+def from_latlon_point(lat, lon, force_zone) -> UtmPoint:
+    if not _latlon_in_bounds(lat, lon):
+        return _invalid_utm()
+    zone = _resolve_zone(lat=lat, lon=lon, force_zone=force_zone)
+    if zone == 0:
+        return _invalid_utm()
+
+    deg2rad = 0.017453292519943295
+    k0 = 0.9996
+    r = 6378137.0
+    e2 = 0.0066943799901413165
+    ep2 = 0.006739496742276434
+
+    lat_rad = lat * deg2rad
+    lat_sin = sin(lat_rad)
+    lat_cos = cos(lat_rad)
+    lat_tan = lat_sin / lat_cos
+    t2 = lat_tan * lat_tan
+    t4 = t2 * t2
+
+    central_lon = float((zone - 1) * 6 - 180 + 3)
+    dlon = _wrap_pi((lon - central_lon) * deg2rad)
+
+    n = r / sqrt(1.0 - e2 * lat_sin * lat_sin)
+    c = ep2 * lat_cos * lat_cos
+    a = lat_cos * dlon
+    a2 = a * a
+    a3 = a2 * a
+    a4 = a3 * a
+    a5 = a4 * a
+    a6 = a5 * a
+
+    m = _meridional_arc(lat_rad)
+    easting = (
+        k0 * n * (
+            a
+            + a3 / 6.0 * (1.0 - t2 + c)
+            + a5 / 120.0 * (5.0 - 18.0 * t2 + t4 + 72.0 * c - 58.0 * ep2)
+        )
+        + 500000.0
+    )
+    northing = k0 * (
+        m
+        + n * lat_tan * (
+            a2 / 2.0
+            + a4 / 24.0 * (5.0 - t2 + 9.0 * c + 4.0 * c * c)
+            + a6 / 720.0 * (61.0 - 58.0 * t2 + t4 + 600.0 * c - 330.0 * ep2)
+        )
+    )
+    northern = lat >= 0.0
+    if not northern:
+        northing = northing + 10000000.0
+    return UtmPoint(easting=easting, northing=northing, zone=zone, northern=northern, valid=True)
+
+
+def to_latlon_point(easting, northing, zone, northern, strict) -> LatLon:
+    if not _utm_inputs_ok(easting=easting, northing=northing, zone=zone, strict=strict):
+        return _invalid_latlon()
+
+    rad2deg = 57.29577951308232
+    k0 = 0.9996
+    r = 6378137.0
+    e2 = 0.0066943799901413165
+    ep2 = 0.006739496742276434
+    m1 = 0.9983242984527954
+
+    x = easting - 500000.0
+    y = northing if northern else northing - 10000000.0
+
+    mu = (y / k0) / (r * m1)
+    p_rad = _footpoint_lat(mu)
+    p_sin = sin(p_rad)
+    p_cos = cos(p_rad)
+    p_tan = p_sin / p_cos
+    t2 = p_tan * p_tan
+    t4 = t2 * t2
+
+    ep_sin = 1.0 - e2 * p_sin * p_sin
+    n = r / sqrt(ep_sin)
+    rad_curv = (1.0 - e2) / ep_sin
+    c = ep2 * p_cos * p_cos
+    c2 = c * c
+
+    d = x / (n * k0)
+    d2 = d * d
+    d3 = d2 * d
+    d4 = d3 * d
+    d5 = d4 * d
+    d6 = d5 * d
+
+    lat_rad = p_rad - (p_tan / rad_curv) * (
+        d2 / 2.0
+        - d4 / 24.0 * (5.0 + 3.0 * t2 + 10.0 * c - 4.0 * c2 - 9.0 * ep2)
+        + d6 / 720.0 * (61.0 + 90.0 * t2 + 298.0 * c + 45.0 * t4 - 252.0 * ep2 - 3.0 * c2)
+    )
+    lon_rad = (
+        d
+        - d3 / 6.0 * (1.0 + 2.0 * t2 + c)
+        + d5 / 120.0 * (5.0 - 2.0 * c + 28.0 * t2 - 3.0 * c2 + 8.0 * ep2 + 24.0 * t4)
+    ) / p_cos
+
+    central_lon = float((zone - 1) * 6 - 180 + 3)
+    lat = lat_rad * rad2deg
+    lon = _wrap_deg(lon_rad * rad2deg + central_lon)
+    return LatLon(lat=lat, lon=lon, valid=True)

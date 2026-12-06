@@ -1,0 +1,58 @@
+# Custom batch-loop template for utm-pa.
+# Zero-copy In/Out buffers are already wired; edit ONLY the marked loop body below,
+# then compile with:
+#   pac build --shared --mode prod -I ../pa custom_batch.pa -o custom_batch.so
+from utm import from_latlon_point
+
+
+def _geofence_valid(ref_easting, ref_northing, ref_zone, max_dist_m) -> bool:
+    if ref_zone < 1 or ref_zone > 60:
+        return False
+    if not isfinite(ref_easting) or not isfinite(ref_northing):
+        return False
+    return isfinite(max_dist_m) and max_dist_m >= 0.0
+
+
+# Zero-copy batch geofence filter: projects (lats, lons) into ref_zone UTM and
+# writes matching (index, distance_meters) pairs within max_dist_m of (ref_e, ref_n).
+# Returns number of matches written, or -1 on invalid buffer lengths / coordinates.
+@export
+def filter_geofence_batch(
+    lats: span[float],
+    lons: span[float],
+    ref_easting: float,
+    ref_northing: float,
+    ref_zone: int,
+    max_dist_m: float,
+    out_indices: span[int],
+    out_dists: span[float],
+) -> int:
+    n = len(lats)
+    if len(lons) != n or len(out_indices) != n or len(out_dists) != n:
+        return -1
+    if not _geofence_valid(
+        ref_easting=ref_easting,
+        ref_northing=ref_northing,
+        ref_zone=ref_zone,
+        max_dist_m=max_dist_m,
+    ):
+        return -1
+
+    max_dist2 = max_dist_m * max_dist_m
+    hits = 0
+
+    # === BEGIN USER LOOP BODY (edit projection / filter logic freely) ===
+    for i in range(n):
+        pt = from_latlon_point(lat=lats[i], lon=lons[i], force_zone=ref_zone)
+        if not pt.valid:
+            return -1
+        de = pt.easting - ref_easting
+        dn = pt.northing - ref_northing
+        d2 = de * de + dn * dn
+        if d2 <= max_dist2:
+            out_indices[hits] = i
+            out_dists[hits] = sqrt(d2)
+            hits += 1
+    # === END USER LOOP BODY ===
+
+    return hits

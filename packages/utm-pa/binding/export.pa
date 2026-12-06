@@ -1,0 +1,131 @@
+# Thin @export binding layer for utm-pa.
+# Validates buffer lengths and numeric domains before calling pure pa/ kernels.
+from utm import from_latlon_point, lat_to_band_index, latlon_to_zone, to_latlon_point
+
+
+@export
+def latlon_to_zone_export(lat: float, lon: float) -> int:
+    return latlon_to_zone(lat, lon)
+
+
+@export
+def lat_to_band_index_export(lat: float) -> int:
+    return lat_to_band_index(lat)
+
+
+# Writes (easting, northing) into out_en[0..1].
+# Returns +zone (1..60) for Northern hemisphere, -zone (-60..-1) for Southern, or 0 on error.
+@export
+def from_latlon_single_export(
+    lat: float,
+    lon: float,
+    force_zone: int,
+    out_en: span[float],
+) -> int:
+    if len(out_en) < 2:
+        return 0
+    pt = from_latlon_point(lat=lat, lon=lon, force_zone=force_zone)
+    if not pt.valid:
+        return 0
+    out_en[0] = pt.easting
+    out_en[1] = pt.northing
+    if pt.northern:
+        return pt.zone
+    return -pt.zone
+
+
+# Writes (lat, lon) into out_ll[0..1]. Returns 1 on success, 0 on invalid input.
+@export
+def to_latlon_single_export(
+    easting: float,
+    northing: float,
+    zone: int,
+    northern: bool,
+    strict: bool,
+    out_ll: span[float],
+) -> int:
+    if len(out_ll) < 2:
+        return 0
+    ll = to_latlon_point(
+        easting=easting,
+        northing=northing,
+        zone=zone,
+        northern=northern,
+        strict=strict,
+    )
+    if not ll.valid:
+        return 0
+    out_ll[0] = ll.lat
+    out_ll[1] = ll.lon
+    return 1
+
+
+def _batch_lens_match(n, l1, l2, l3, l4, l5) -> bool:
+    return l1 == n and l2 == n and l3 == n and l4 == n and l5 == n
+
+
+# Zero-copy batch lat/lon -> UTM projection.
+# Returns count converted, or -1 on length mismatch / invalid coordinate.
+@export
+def from_latlon_batch_export(
+    lats: span[float],
+    lons: span[float],
+    out_easting: span[float],
+    out_northing: span[float],
+    out_zones: span[int],
+    out_northern: span[u8],
+    force_zone: int,
+) -> int:
+    n = len(lats)
+    if not _batch_lens_match(
+        n=n,
+        l1=len(lons),
+        l2=len(out_easting),
+        l3=len(out_northing),
+        l4=len(out_zones),
+        l5=len(out_northern),
+    ):
+        return -1
+    if force_zone < 0 or force_zone > 60:
+        return -1
+    for i in range(n):
+        pt = from_latlon_point(lat=lats[i], lon=lons[i], force_zone=force_zone)
+        if not pt.valid:
+            return -1
+        out_easting[i] = pt.easting
+        out_northing[i] = pt.northing
+        out_zones[i] = pt.zone
+        out_northern[i] = u8(1) if pt.northern else u8(0)
+    return n
+
+
+# Zero-copy batch UTM -> lat/lon inverse projection.
+# Returns count converted, or -1 on length mismatch / invalid coordinate.
+@export
+def to_latlon_batch_export(
+    eastings: span[float],
+    northings: span[float],
+    zones: span[int],
+    norths: span[u8],
+    strict: bool,
+    out_lats: span[float],
+    out_lons: span[float],
+) -> int:
+    n = len(eastings)
+    if len(northings) != n or len(zones) != n or len(norths) != n:
+        return -1
+    if len(out_lats) != n or len(out_lons) != n:
+        return -1
+    for i in range(n):
+        ll = to_latlon_point(
+            easting=eastings[i],
+            northing=northings[i],
+            zone=zones[i],
+            northern=(norths[i] != u8(0)),
+            strict=strict,
+        )
+        if not ll.valid:
+            return -1
+        out_lats[i] = ll.lat
+        out_lons[i] = ll.lon
+    return n
