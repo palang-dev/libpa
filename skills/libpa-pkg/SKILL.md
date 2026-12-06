@@ -118,3 +118,9 @@ If `pac` is in a virtualenv not on `PATH`, set `PA_PAC=/path/to/pac`.
 - [ ] `python tools/build.py test <name>-pa` passes pure `.pa` binary test, `loop-template` `.so` E2E test, and all `pytest` differential + adversarial security tests (empty buffers, read-only `bytes` passed to writable `span`, mismatched `dtype`, overlapping/aliased buffers, integer overflow / negative bounds, and `NaN`/`Inf` inputs where floats apply).
 - [ ] `python tools/build.py wheel <name>-pa` produces a platform- & ABI-tagged wheel (`cp3XX-...`, not `py3-none-any`) containing `_native*` and `_pa/*.pa`.
 - [ ] `python benchmarks/bench_<name>.py` runs cleanly with parity verified and real numbers written into `packages/<name>-pa/README.md`.
+
+## 6. Release & PyPI Publishing Gotchas
+
+- **GitHub Actions `> 3 tags` suppression**: Pushing more than 3 tags in a single `git push` silently suppresses ALL tag-triggered workflow runs on GitHub. When releasing 4+ packages, push `<= 3` tags per command or dispatch individually via `gh workflow run release.yml --ref main -f package=<name>-pa -f publish=true`.
+- **PyPI new-project rate limit (`429 Too many new projects created`)**: PyPI enforces a sliding per-account cap on registering brand-new distribution names (typically 3–4 new projects per day). Stagger brand-new package releases across windows; if a run builds all wheels cleanly and only `publish` hits 429, rerun just the upload later via `gh run rerun <id> --failed` (no rebuild required).
+- **CPython 3.10 + `--no-build-isolation`**: Keep `tomli` installed in `CIBW_BEFORE_BUILD` for `pa_lang.pep517` packages so Python 3.10 can parse `pyproject.toml`.

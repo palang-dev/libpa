@@ -232,17 +232,20 @@ def scaffold(pkg: str, description: str, use_pep517: bool, force: bool, out_root
             "from __future__ import annotations\n\n"
             "from pathlib import Path\n\n"
             "from . import _native\n\n"
-            '__all__ = ["compute_item"]\n\n\n'
-            "def _pa_libs_dir() -> str:\n"
-            f'    """Entry point for `pa_lang.libs` static imports (`from {core} import ...`)."""\n'
+            '__all__ = ["compute_item", "pa_lib_dir"]\n\n\n'
+            "def pa_lib_dir() -> Path:\n"
+            f'    """Return the directory containing {pkg}\'s pure Pa source files (`pa/`)."""\n'
             '    bundled = Path(__file__).resolve().parent / "_pa"\n'
             "    if bundled.is_dir():\n"
-            "        return str(bundled)\n"
-            '    return str(Path(__file__).resolve().parents[2] / "pa")\n\n\n'
+            "        return bundled\n"
+            '    return Path(__file__).resolve().parents[2] / "pa"\n\n\n'
+            "def _pa_libs_dir() -> str:\n"
+            f'    """Entry point for `pa_lang.libs` static imports (`from {core} import ...`)."""\n'
+            "    return str(pa_lib_dir())\n\n\n"
             "def compute_item(x: float) -> float:\n"
             "    return _native.compute_single_export(float(x))\n"
         ),
-        pkg_dir / "python" / mod / "__init__.pyi": "def compute_item(x: float) -> float: ...\n",
+        pkg_dir / "python" / mod / "__init__.pyi": "from pathlib import Path\ndef compute_item(x: float) -> float: ...\ndef pa_lib_dir() -> Path: ...\n",
         pkg_dir / "python" / mod / "py.typed": "",
         pkg_dir / "loop-template" / "custom_batch.pa": (
             f"# Custom batch-loop template for {pkg}.\n"
@@ -288,15 +291,45 @@ def scaffold(pkg: str, description: str, use_pep517: bool, force: bool, out_root
             "    return 0\n"
         ),
         pkg_dir / "tests" / f"test_{mod}.py": (
-            f'"""Differential & adversarial tests for {pkg}."""\n'
+            f'"""Differential, adversarial, and loop-template E2E tests for {pkg}."""\n'
             "from __future__ import annotations\n\n"
-            "from pathlib import Path\n"
-            f"import {mod}\n\n\n"
-            "def test_package_name_and_pa_libs_entry():\n"
+            "import importlib.util\n"
+            "import shutil\n"
+            "import subprocess\n"
+            "import sys\n"
+            "from array import array\n"
+            "from pathlib import Path\n\n"
+            "import pytest\n\n"
+            f"import {mod}\n\n"
+            "PKG_ROOT = Path(__file__).resolve().parent.parent\n\n\n"
+            "def test_package_name_and_pa_libs_entry() -> None:\n"
             f'    assert {mod}.__name__ == "{mod}"\n'
             f'    assert (Path({mod}._pa_libs_dir()) / "{core}.pa").is_file()\n\n\n'
-            "def test_basic_compute():\n"
-            f"    assert {mod}.compute_item(3.0) == 6.0\n"
+            "def test_basic_compute() -> None:\n"
+            f"    assert {mod}.compute_item(3.0) == 6.0\n\n\n"
+            "def test_loop_template_end_to_end(tmp_path: Path) -> None:\n"
+            '    pac = shutil.which("pac")\n'
+            "    if pac is None:\n"
+            '        cand = Path(sys.executable).parent / "pac"\n'
+            "        if cand.is_file():\n"
+            "            pac = str(cand)\n"
+            "    if pac is None:\n"
+            '        pytest.skip("pac not found")\n'
+            '    template = PKG_ROOT / "loop-template" / "custom_batch.pa"\n'
+            '    ext = ".pyd" if sys.platform == "win32" else ".so"\n'
+            '    so_path = tmp_path / f"custom_batch{ext}"\n'
+            "    subprocess.run(\n"
+            f'        [pac, "build", "--shared", "--mode", "prod", "-I", {mod}._pa_libs_dir(), str(template), "-o", str(so_path)],\n'
+            "        check=True,\n"
+            "    )\n"
+            '    spec = importlib.util.spec_from_file_location("custom_batch", so_path)\n'
+            "    assert spec is not None and spec.loader is not None\n"
+            "    mod_batch = importlib.util.module_from_spec(spec)\n"
+            "    spec.loader.exec_module(mod_batch)\n"
+            '    xs = array("d", [1.0, 2.5, 4.0])\n'
+            '    out = array("d", [0.0]) * len(xs)\n'
+            "    assert mod_batch.run_batch(xs, out) == 3\n"
+            "    assert list(out) == [2.0, 5.0, 8.0]\n"
         ),
         pkg_dir / "pyproject.toml": (
             _pyproject_pep517(pkg, core, mod, description)
@@ -343,7 +376,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Scaffold a new <name>-pa package in libpa")
     ap.add_argument("package", help="Package name ending in -pa (e.g. fft-pa)")
     ap.add_argument("--description", default="Fast native LLVM-compiled library for Python & Pa")
-    ap.add_argument("--pep517", action="store_true", help="Use zero-setup.py pa_lang.pep517 build backend (requires pa-compiler>=0.1.4)")
+    ap.add_argument("--pep517", action="store_true", help="Use zero-setup.py pa_lang.pep517 build backend (requires pa-compiler>=0.1.5)")
     ap.add_argument("--force", action="store_true", help="Overwrite existing package directory")
     ap.add_argument("--out-root", type=Path, default=None, help="Override monorepo root (for testing)")
     args = ap.parse_args()

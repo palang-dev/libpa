@@ -36,16 +36,20 @@ def find_pac() -> str:
     raise SystemExit("error: `pac` compiler not found (install `pa-compiler` or set PA_PAC)")
 
 
-def discover_packages(target: str | None = None) -> list[Path]:
-    pkgs = sorted(
+def discover_packages(targets: list[str] | None = None) -> list[Path]:
+    all_pkgs = sorted(
         p for p in PACKAGES_DIR.iterdir()
         if p.is_dir() and (p / "pyproject.toml").is_file() and (p / "binding" / "export.pa").is_file()
     )
-    if target:
-        pkgs = [p for p in pkgs if p.name == target]
-        if not pkgs:
-            raise SystemExit(f"error: unknown package '{target}'")
-    return pkgs
+    if not targets:
+        return all_pkgs
+    by_name = {p.name: p for p in all_pkgs}
+    selected: list[Path] = []
+    for t in targets:
+        if t not in by_name:
+            raise SystemExit(f"error: unknown package '{t}'")
+        selected.append(by_name[t])
+    return selected
 
 
 def mod_name_for(pkg_dir: Path) -> str:
@@ -126,19 +130,19 @@ def main() -> int:
 
     for name in ("check", "test"):
         sp = sub.add_parser(name)
-        sp.add_argument("package", nargs="?", help="package name (e.g. levenshtein-pa); omit for all")
+        sp.add_argument("packages", nargs="*", help="package name(s) (e.g. dtw-pa hnsw-pa); omit for all")
 
     bp = sub.add_parser("build")
-    bp.add_argument("package", nargs="?", help="package name (e.g. levenshtein-pa); omit for all")
+    bp.add_argument("packages", nargs="*", help="package name(s); omit for all")
     bp.add_argument("--mode", choices=("dev", "prod"), default="prod")
 
     wp = sub.add_parser("wheel")
-    wp.add_argument("package", nargs="?", help="package name (e.g. levenshtein-pa); omit for all")
+    wp.add_argument("packages", nargs="*", help="package name(s); omit for all")
     wp.add_argument("--out-dir", default=str(ROOT / "dist"))
 
     args = ap.parse_args()
     pac = find_pac()
-    pkgs = discover_packages(args.package)
+    pkgs = discover_packages(args.packages)
 
     if args.cmd == "check":
         cmd_check(pac, pkgs)
