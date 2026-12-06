@@ -102,7 +102,8 @@ def test_loop_template_end_to_end(tmp_path: Path) -> None:
     if pac is None:
         pytest.skip("pac not found")
     template = PKG_ROOT / "loop-template" / "custom_batch.pa"
-    so_path = tmp_path / "custom_batch.so"
+    ext = ".pyd" if sys.platform == "win32" else ".so"
+    so_path = tmp_path / f"custom_batch{ext}"
     subprocess.run(
         [pac, "build", "--shared", "--mode", "prod", "-I", str(bp.pa_lib_dir()), str(template), "-o", str(so_path)],
         check=True,

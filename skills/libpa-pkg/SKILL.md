@@ -67,7 +67,7 @@ packages/<name>-pa/
    - Set `requires-python = ">=3.10"` in `pyproject.toml`; `.github/workflows/release.yml` builds across **CPython 3.10, 3.11, 3.12, 3.13, and 3.14** on Linux (`manylinux_2_28`), macOS, and Windows via `cibuildwheel@v3.0.0`.
    - **Forward-compatible `abi3` wheels (`cp311-abi3`)**: All C-API calls emitted by `pac build --shared` (including `Py_buffer` / `PyObject_GetBuffer` added in PEP 688) are compatible with `Py_LIMITED_API = 0x030B0000` (`pac build --shared --abi3`). Once `pa-compiler` with `--abi3` is published, packages can emit a single `cp311-abi3` wheel per OS covering Python 3.11+ (3.11, 3.12, 3.13, 3.14, 3.15+) alongside a regular `cp310-cp310` wheel for 3.10.
    - Provide complete `__init__.pyi` stubs, `py.typed`, and `_pa_libs_dir()` registered under `[project.entry-points."pa_lang.libs"]` so `pip install <name>-pa` works for both Python `import <mod>` and pure Pa static imports.
-   - In `test_<mod>.py` `loop-template` E2E tests, locate `pac` via `shutil.which("pac") or (Path(sys.executable).parent / "pac")` (avoid `.resolve()`, which breaks venv symlinks).
+   - In `test_<mod>.py` `loop-template` E2E tests, locate `pac` via `shutil.which("pac") or (Path(sys.executable).parent / "pac")` (avoid `.resolve()`, which breaks venv symlinks), and output `custom_batch{".pyd" if sys.platform == "win32" else ".so"}` so Windows `importlib` loads it.
 4. **Custom Batch Loop Template (`loop-template/custom_batch.pa`)**
    - Pre-wire zero-copy inputs (`span[...]`), upfront offset/length validation, and pre-allocated writable output `span[...]` buffers.
    - Clearly delimit the editable region with:
