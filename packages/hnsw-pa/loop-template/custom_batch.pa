@@ -1,0 +1,63 @@
+# Custom batch-loop template for hnsw-pa.
+# Zero-copy In/Out buffers are wired; edit ONLY the marked loop body below,
+# then compile with:
+#   pac build --shared --mode prod -I ../pa custom_batch.pa -o custom_batch.so
+from hnsw import hnsw_search_one
+
+
+def _filter_hits(tmp_ids, tmp_dst, got, k, target_tag, max_dist, node_tags, out_ids, out_dists, base) -> int:
+    kept = 0
+    n_tags = len(node_tags)
+    for j in range(got):
+        if kept >= k or tmp_dst[j] > max_dist:
+            break
+        eid = tmp_ids[j]
+        if eid >= 0 and eid < n_tags and node_tags[eid] == target_tag:
+            out_ids[base + kept] = eid
+            out_dists[base + kept] = tmp_dst[j]
+            kept += 1
+    return kept
+
+
+# Zero-copy batch metadata-filtered RAG search:
+# Runs HNSW search with oversampled beam (ef_search) and filters candidates by tenant/tag
+# and maximum distance threshold in native code without Python round-trips.
+@export
+def search_batch_filtered(
+    queries: span[f32], n_queries: int, k: int, ef_search: int,
+    target_tag: int, max_dist: float, node_tags: span[int],
+    hdr: span[int], vectors: span[f32], inv_norms: span[f32], node_meta: span[int],
+    deleted: span[u8], links0: span[int], upper_links: span[int], visited: span[int],
+    out_ids: span[int], out_dists: span[float], out_counts: span[int],
+) -> int:
+    if len(hdr) < 12 or n_queries < 0 or k <= 0 or ef_search < k or not isfinite(max_dist):
+        return -1
+    dim = hdr[3]
+    if len(queries) != n_queries * dim or len(node_tags) < hdr[0]:
+        return -1
+    if len(out_ids) != n_queries * k or len(out_dists) != n_queries * k or len(out_counts) != n_queries:
+        return -1
+
+    tmp_ids_buf = [0] * ef_search
+    tmp_dst_buf = [0.0] * ef_search
+    tmp_ids = span(tmp_ids_buf, 0, ef_search)
+    tmp_dst = span(tmp_dst_buf, 0, ef_search)
+
+    # === BEGIN USER LOOP BODY (edit metadata predicate / distance reranking freely) ===
+    for q_idx in range(n_queries):
+        q_slice = span(queries, q_idx * dim, dim)
+        got = hnsw_search_one(
+            query=q_slice, k=ef_search, ef_search=ef_search,
+            hdr=mut(hdr), vectors=vectors, inv_norms=inv_norms, node_meta=node_meta,
+            deleted=deleted, links0=links0, upper_links=upper_links, visited=mut(visited),
+            out_ids=mut(tmp_ids), out_dists=mut(tmp_dst),
+        )
+        if got < 0:
+            return -1
+        out_counts[q_idx] = _filter_hits(
+            tmp_ids=tmp_ids, tmp_dst=tmp_dst, got=got, k=k, target_tag=target_tag,
+            max_dist=max_dist, node_tags=node_tags, out_ids=mut(out_ids), out_dists=mut(out_dists), base=q_idx * k,
+        )
+    # === END USER LOOP BODY ===
+
+    return n_queries

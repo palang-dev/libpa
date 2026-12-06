@@ -1,0 +1,174 @@
+# Python binding layer for hnsw-pa — ONLY @export wrappers over pa/hnsw.pa.
+from hnsw import (
+    HnswStats,
+    hnsw_add_batch,
+    hnsw_add_one,
+    hnsw_init,
+    hnsw_mark_deleted,
+    hnsw_search_batch,
+    hnsw_search_one,
+    hnsw_stats,
+)
+
+
+@export
+def init_index(
+    hdr: span[int],
+    dim: int,
+    m: int,
+    m0: int,
+    metric: int,
+    seed: int,
+    capacity: int,
+    upper_cap: int,
+) -> int:
+    return hnsw_init(
+        hdr=mut(hdr),
+        dim=dim,
+        m=m,
+        m0=m0,
+        metric=metric,
+        seed=seed,
+        capacity=capacity,
+        upper_cap=upper_cap,
+    )
+
+
+@export
+def add_one(
+    vec: span[f32],
+    ext_id: int,
+    ef_construction: int,
+    hdr: span[int],
+    vectors: span[f32],
+    inv_norms: span[f32],
+    node_meta: span[int],
+    deleted: span[u8],
+    links0: span[int],
+    upper_links: span[int],
+    visited: span[int],
+) -> int:
+    return hnsw_add_one(
+        vec=vec,
+        ext_id=ext_id,
+        ef_construction=ef_construction,
+        hdr=mut(hdr),
+        vectors=mut(vectors),
+        inv_norms=mut(inv_norms),
+        node_meta=mut(node_meta),
+        deleted=mut(deleted),
+        links0=mut(links0),
+        upper_links=mut(upper_links),
+        visited=mut(visited),
+    )
+
+
+@export
+def add_batch(
+    vecs: span[f32],
+    ext_ids: span[int],
+    n_add: int,
+    ef_construction: int,
+    hdr: span[int],
+    vectors: span[f32],
+    inv_norms: span[f32],
+    node_meta: span[int],
+    deleted: span[u8],
+    links0: span[int],
+    upper_links: span[int],
+    visited: span[int],
+) -> int:
+    return hnsw_add_batch(
+        vecs=vecs,
+        ext_ids=ext_ids,
+        n_add=n_add,
+        ef_construction=ef_construction,
+        hdr=mut(hdr),
+        vectors=mut(vectors),
+        inv_norms=mut(inv_norms),
+        node_meta=mut(node_meta),
+        deleted=mut(deleted),
+        links0=mut(links0),
+        upper_links=mut(upper_links),
+        visited=mut(visited),
+    )
+
+
+@export
+def search_one(
+    query: span[f32],
+    k: int,
+    ef_search: int,
+    hdr: span[int],
+    vectors: span[f32],
+    inv_norms: span[f32],
+    node_meta: span[int],
+    deleted: span[u8],
+    links0: span[int],
+    upper_links: span[int],
+    visited: span[int],
+    out_ids: span[int],
+    out_dists: span[float],
+) -> int:
+    return hnsw_search_one(
+        query=query,
+        k=k,
+        ef_search=ef_search,
+        hdr=mut(hdr),
+        vectors=vectors,
+        inv_norms=inv_norms,
+        node_meta=node_meta,
+        deleted=deleted,
+        links0=links0,
+        upper_links=upper_links,
+        visited=mut(visited),
+        out_ids=mut(out_ids),
+        out_dists=mut(out_dists),
+    )
+
+
+@export
+def search_batch(
+    queries: span[f32],
+    n_queries: int,
+    k: int,
+    ef_search: int,
+    hdr: span[int],
+    vectors: span[f32],
+    inv_norms: span[f32],
+    node_meta: span[int],
+    deleted: span[u8],
+    links0: span[int],
+    upper_links: span[int],
+    visited: span[int],
+    out_ids: span[int],
+    out_dists: span[float],
+    out_counts: span[int],
+) -> int:
+    return hnsw_search_batch(
+        queries=queries,
+        n_queries=n_queries,
+        k=k,
+        ef_search=ef_search,
+        hdr=mut(hdr),
+        vectors=vectors,
+        inv_norms=inv_norms,
+        node_meta=node_meta,
+        deleted=deleted,
+        links0=links0,
+        upper_links=upper_links,
+        visited=mut(visited),
+        out_ids=mut(out_ids),
+        out_dists=mut(out_dists),
+        out_counts=mut(out_counts),
+    )
+
+
+@export
+def mark_deleted(hdr: span[int], node_meta: span[int], deleted: span[u8], ext_id: int) -> int:
+    return hnsw_mark_deleted(hdr=hdr, node_meta=node_meta, deleted=mut(deleted), ext_id=ext_id)
+
+
+@export
+def get_stats(hdr: span[int], deleted: span[u8]) -> HnswStats:
+    return hnsw_stats(hdr=hdr, deleted=deleted)

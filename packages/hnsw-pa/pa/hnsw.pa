@@ -1,0 +1,763 @@
+# Pure Pa flat-array HNSW (Hierarchical Navigable Small World) approximate nearest neighbor index.
+# Clean-room implementation of Malkov & Yashunin (2018) Algorithms 1, 2, 4 & 5.
+# Zero @export, zero Python runtime dependency, zero pointer chasing.
+#
+# Flat buffer layout:
+#   hdr[0..11]: [n_nodes, entry_point, max_level, dim, M, M0, metric, rng_state,
+#                upper_used, upper_cap, visit_epoch, capacity]
+#     metric: 0 = L2 (Euclidean), 1 = Cosine (1 - cos), 2 = Negative Inner Product (-dot)
+#   vectors:     capacity * dim (f32, row-major)
+#   inv_norms:   capacity       (f32, 1/||v|| for Cosine, 1.0 if zero vector)
+#   node_meta:   capacity * 4   (i64, [ext_id, level, deg0, upper_off] per node)
+#   deleted:     capacity       (u8,  0 = active, 1 = soft-deleted)
+#   links0:      capacity * M0  (i64, dense layer-0 adjacency)
+#   upper_links: upper_cap * (M + 1) (i64, [deg, nb_0, ..., nb_{M-1}] per upper slot)
+#   visited:     capacity       (i64, monotonic epoch tags for O(1) visited checks)
+
+@struct
+class GreedyHit:
+    node: int
+    dist: float
+
+
+@struct
+class HnswStats:
+    n_nodes: int
+    active_nodes: int
+    max_level: int
+    upper_used: int
+    valid: bool
+
+
+def _all_finite_f32(arr, start, count) -> bool:
+    for i in range(count):
+        if not isfinite(float(arr[start + i])):
+            return False
+    return True
+
+
+def _vec_inv_norm(arr, start, dim) -> float:
+    acc = 0.0
+    for i in range(dim):
+        v = float(arr[start + i])
+        acc = acc + v * v
+    if acc <= 0.0:
+        return 0.0
+    return 1.0 / sqrt(acc)
+
+
+def _dist_query_node(q, q_off, q_inv, vectors, inv_norms, nid, dim, metric) -> float:
+    base = nid * dim
+    if metric == 0:
+        acc = 0.0
+        for i in range(dim):
+            d = float(q[q_off + i]) - float(vectors[base + i])
+            acc = acc + d * d
+        return acc
+    dot = 0.0
+    for i in range(dim):
+        dot = dot + float(q[q_off + i]) * float(vectors[base + i])
+    if metric == 1:
+        vn = float(inv_norms[nid])
+        if q_inv == 0.0 or vn == 0.0:
+            return 1.0
+        c = dot * q_inv * vn
+        if c > 1.0:
+            c = 1.0
+        elif c < -1.0:
+            c = -1.0
+        return 1.0 - c
+    return -dot
+
+
+def _dist_nodes(u, v, vectors, inv_norms, dim, metric) -> float:
+    ub = u * dim
+    vb = v * dim
+    if metric == 0:
+        acc = 0.0
+        for i in range(dim):
+            d = float(vectors[ub + i]) - float(vectors[vb + i])
+            acc = acc + d * d
+        return acc
+    dot = 0.0
+    for i in range(dim):
+        dot = dot + float(vectors[ub + i]) * float(vectors[vb + i])
+    if metric == 1:
+        un = float(inv_norms[u])
+        vn = float(inv_norms[v])
+        if un == 0.0 or vn == 0.0:
+            return 1.0
+        c = dot * un * vn
+        if c > 1.0:
+            c = 1.0
+        elif c < -1.0:
+            c = -1.0
+        return 1.0 - c
+    return -dot
+
+
+# --- Min-heap (smallest dist at index 0) & Max-heap (largest dist at index 0) ---
+
+def _min_push(ids, dists, size, nid, d) -> int:
+    i = size
+    ids[i] = nid
+    dists[i] = d
+    while i > 0:
+        p = (i - 1) >> 1
+        if dists[i] < dists[p]:
+            dists[i], dists[p] = dists[p], dists[i]
+            ids[i], ids[p] = ids[p], ids[i]
+            i = p
+        else:
+            break
+    return size + 1
+
+
+def _min_pop(ids, dists, size) -> int:
+    new_sz = size - 1
+    if new_sz <= 0:
+        return 0
+    ids[0] = ids[new_sz]
+    dists[0] = dists[new_sz]
+    i = 0
+    while True:
+        l = (i << 1) + 1
+        if l >= new_sz:
+            break
+        r = l + 1
+        best = l
+        if r < new_sz and dists[r] < dists[l]:
+            best = r
+        if dists[best] < dists[i]:
+            dists[i], dists[best] = dists[best], dists[i]
+            ids[i], ids[best] = ids[best], ids[i]
+            i = best
+        else:
+            break
+    return new_sz
+
+
+def _max_push(ids, dists, size, nid, d) -> int:
+    i = size
+    ids[i] = nid
+    dists[i] = d
+    while i > 0:
+        p = (i - 1) >> 1
+        if dists[i] > dists[p]:
+            dists[i], dists[p] = dists[p], dists[i]
+            ids[i], ids[p] = ids[p], ids[i]
+            i = p
+        else:
+            break
+    return size + 1
+
+
+def _max_pop(ids, dists, size) -> int:
+    new_sz = size - 1
+    if new_sz <= 0:
+        return 0
+    ids[0] = ids[new_sz]
+    dists[0] = dists[new_sz]
+    i = 0
+    while True:
+        l = (i << 1) + 1
+        if l >= new_sz:
+            break
+        r = l + 1
+        best = l
+        if r < new_sz and dists[r] > dists[l]:
+            best = r
+        if dists[best] > dists[i]:
+            dists[i], dists[best] = dists[best], dists[i]
+            ids[i], ids[best] = ids[best], ids[i]
+            i = best
+        else:
+            break
+    return new_sz
+
+
+def _sort_ascending(ids, dists, n) -> None:
+    for i in range(1, n):
+        kid = ids[i]
+        kd = dists[i]
+        j = i - 1
+        while j >= 0 and dists[j] > kd:
+            ids[j + 1] = ids[j]
+            dists[j + 1] = dists[j]
+            j -= 1
+        ids[j + 1] = kid
+        dists[j + 1] = kd
+
+
+# --- Unified layer adjacency accessors ---
+
+def _layer_deg(node_meta, upper_links, u, level, m_stride) -> int:
+    if level == 0:
+        return node_meta[u * 4 + 2]
+    off = node_meta[u * 4 + 3]
+    return upper_links[(off + (level - 1)) * m_stride]
+
+
+def _layer_nbr(node_meta, links0, upper_links, u, level, k, m0, m_stride) -> int:
+    if level == 0:
+        return links0[u * m0 + k]
+    off = node_meta[u * 4 + 3]
+    return upper_links[(off + (level - 1)) * m_stride + 1 + k]
+
+
+def _layer_append_nbr(node_meta, links0, upper_links, u, level, nb, m0, m_stride) -> None:
+    if level == 0:
+        deg = node_meta[u * 4 + 2]
+        links0[u * m0 + deg] = nb
+        node_meta[u * 4 + 2] = deg + 1
+        return
+    slot = node_meta[u * 4 + 3] + (level - 1)
+    base = slot * m_stride
+    deg = upper_links[base]
+    upper_links[base + 1 + deg] = nb
+    upper_links[base] = deg + 1
+
+
+def _layer_write_nbrs(node_meta, links0, upper_links, u, level, src_ids, count, m0, m_stride) -> None:
+    if level == 0:
+        base = u * m0
+        for k in range(count):
+            links0[base + k] = src_ids[k]
+        node_meta[u * 4 + 2] = count
+        return
+    slot = node_meta[u * 4 + 3] + (level - 1)
+    base = slot * m_stride
+    upper_links[base] = count
+    for k in range(count):
+        upper_links[base + 1 + k] = src_ids[k]
+
+
+def _layer_has_nbr(node_meta, links0, upper_links, u, level, target, m0, m_stride) -> bool:
+    deg = _layer_deg(node_meta=node_meta, upper_links=upper_links, u=u, level=level, m_stride=m_stride)
+    for k in range(deg):
+        if _layer_nbr(node_meta=node_meta, links0=links0, upper_links=upper_links, u=u, level=level, k=k, m0=m0, m_stride=m_stride) == target:
+            return True
+    return False
+
+
+# --- Validation, RNG level sampling, and O(1) visited epochs ---
+
+def _buffers_valid(hdr, vectors, inv_norms, node_meta, deleted, links0, upper_links, visited) -> bool:
+    if len(hdr) < 12:
+        return False
+    n_nodes = hdr[0]
+    dim = hdr[3]
+    m = hdr[4]
+    m0 = hdr[5]
+    metric = hdr[6]
+    upper_used = hdr[8]
+    upper_cap = hdr[9]
+    cap = hdr[11]
+    if dim <= 0 or m < 2 or m0 < m or metric < 0 or metric > 2 or cap <= 0 or upper_cap < 0:
+        return False
+    if n_nodes < 0 or n_nodes > cap or upper_used < 0 or upper_used > upper_cap:
+        return False
+    if len(vectors) < cap * dim or len(inv_norms) < cap or len(node_meta) < cap * 4:
+        return False
+    if len(deleted) < cap or len(links0) < cap * m0 or len(upper_links) < upper_cap * (m + 1) or len(visited) < cap:
+        return False
+    return True
+
+
+def _next_epoch(hdr, visited, n_nodes) -> int:
+    ep = hdr[10] + 1
+    if ep >= 2000000000 or ep <= 0:
+        for i in range(n_nodes):
+            visited[i] = 0
+        ep = 1
+    hdr[10] = ep
+    return ep
+
+
+def _sample_level(hdr) -> int:
+    mask62 = 4611686018427387903
+    st = (hdr[7] * 6364136223846793005 + 1442695040888963407) & mask62
+    hdr[7] = st
+    u = float((st >> 10) + 1) / 4503599627370497.0
+    m = hdr[4]
+    ml = 1.0 / log(float(m))
+    lvl = int(-log(u) * ml)
+    if lvl < 0:
+        return 0
+    if lvl > 16:
+        return 16
+    return lvl
+
+
+# --- Greedy upper-layer descent (ef = 1) ---
+
+def _greedy_layer(q, q_off, q_inv, vectors, inv_norms, node_meta, links0, upper_links, ep, ep_dist, level, dim, metric, m0, m_stride) -> GreedyHit:
+    cur = ep
+    cur_d = ep_dist
+    changed = True
+    while changed:
+        changed = False
+        deg = _layer_deg(node_meta=node_meta, upper_links=upper_links, u=cur, level=level, m_stride=m_stride)
+        for k in range(deg):
+            nb = _layer_nbr(node_meta=node_meta, links0=links0, upper_links=upper_links, u=cur, level=level, k=k, m0=m0, m_stride=m_stride)
+            d = _dist_query_node(q=q, q_off=q_off, q_inv=q_inv, vectors=vectors, inv_norms=inv_norms, nid=nb, dim=dim, metric=metric)
+            if d < cur_d:
+                cur_d = d
+                cur = nb
+                changed = True
+    return GreedyHit(node=cur, dist=cur_d)
+
+
+def _descend_to_level(
+    q, q_off, q_inv, vectors, inv_norms, node_meta, links0, upper_links,
+    ep, ep_dist, start_level, target_level, dim, metric, m0, m_stride,
+) -> GreedyHit:
+    cur_node = ep
+    cur_dist = ep_dist
+    cur_l = start_level
+    while cur_l > target_level:
+        gh = _greedy_layer(
+            q=q, q_off=q_off, q_inv=q_inv, vectors=vectors, inv_norms=inv_norms,
+            node_meta=node_meta, links0=links0, upper_links=upper_links,
+            ep=cur_node, ep_dist=cur_dist, level=cur_l, dim=dim, metric=metric, m0=m0, m_stride=m_stride,
+        )
+        cur_node = gh.node
+        cur_dist = gh.dist
+        cur_l -= 1
+    return GreedyHit(node=cur_node, dist=cur_dist)
+
+
+# --- Beam search on a single layer (Malkov & Yashunin Algorithm 2) ---
+
+def _push_bounded_max(w_ids, w_dst, w_sz, ef, nid, d) -> int:
+    sz = _max_push(ids=mut(w_ids), dists=mut(w_dst), size=w_sz, nid=nid, d=d)
+    if sz > ef:
+        return _max_pop(ids=mut(w_ids), dists=mut(w_dst), size=sz)
+    return sz
+
+
+def _search_layer(
+    q, q_off, q_inv, hdr, vectors, inv_norms, node_meta, links0, upper_links, visited,
+    ep, ep_dist, ef, level, out_ids, out_dists,
+) -> int:
+    n_nodes = hdr[0]
+    dim = hdr[3]
+    m0 = hdr[5]
+    metric = hdr[6]
+    m_stride = hdr[4] + 1
+    epoch = _next_epoch(hdr=mut(hdr), visited=mut(visited), n_nodes=n_nodes)
+
+    cand_cap = min(n_nodes + 1, max(ef * 16 + 64, 512))
+    c_ids_buf = [0] * cand_cap
+    c_dst_buf = [0.0] * cand_cap
+    w_ids_buf = [0] * (ef + 1)
+    w_dst_buf = [0.0] * (ef + 1)
+    c_ids = span(c_ids_buf, 0, cand_cap)
+    c_dst = span(c_dst_buf, 0, cand_cap)
+    w_ids = span(w_ids_buf, 0, ef + 1)
+    w_dst = span(w_dst_buf, 0, ef + 1)
+
+    visited[ep] = epoch
+    c_sz = _min_push(ids=mut(c_ids), dists=mut(c_dst), size=0, nid=ep, d=ep_dist)
+    w_sz = _max_push(ids=mut(w_ids), dists=mut(w_dst), size=0, nid=ep, d=ep_dist)
+
+    while c_sz > 0:
+        cur = c_ids[0]
+        cur_d = c_dst[0]
+        c_sz = _min_pop(ids=mut(c_ids), dists=mut(c_dst), size=c_sz)
+        if w_sz >= ef and cur_d > w_dst[0]:
+            break
+        deg = _layer_deg(node_meta=node_meta, upper_links=upper_links, u=cur, level=level, m_stride=m_stride)
+        for k in range(deg):
+            nb = _layer_nbr(node_meta=node_meta, links0=links0, upper_links=upper_links, u=cur, level=level, k=k, m0=m0, m_stride=m_stride)
+            if visited[nb] == epoch:
+                continue
+            visited[nb] = epoch
+            d = _dist_query_node(q=q, q_off=q_off, q_inv=q_inv, vectors=vectors, inv_norms=inv_norms, nid=nb, dim=dim, metric=metric)
+            if w_sz >= ef and d >= w_dst[0]:
+                continue
+            if c_sz < cand_cap:
+                c_sz = _min_push(ids=mut(c_ids), dists=mut(c_dst), size=c_sz, nid=nb, d=d)
+            w_sz = _push_bounded_max(w_ids=mut(w_ids), w_dst=mut(w_dst), w_sz=w_sz, ef=ef, nid=nb, d=d)
+
+    for i in range(w_sz):
+        out_ids[i] = w_ids[i]
+        out_dists[i] = w_dst[i]
+    _sort_ascending(ids=mut(out_ids), dists=mut(out_dists), n=w_sz)
+    return w_sz
+
+
+# --- Heuristic neighbor selection (Malkov & Yashunin Algorithm 4, keep_pruned=True) ---
+
+def _select_heuristic(cand_ids, cand_dists, n_cand, max_m, vectors, inv_norms, dim, metric, out_sel) -> int:
+    if n_cand <= max_m:
+        for i in range(n_cand):
+            out_sel[i] = cand_ids[i]
+        return n_cand
+    sel = 0
+    pruned_buf = [0] * n_cand
+    n_pruned = 0
+    for i in range(n_cand):
+        if sel >= max_m:
+            break
+        cid = cand_ids[i]
+        cd = cand_dists[i]
+        good = True
+        for j in range(sel):
+            d_inter = _dist_nodes(u=cid, v=out_sel[j], vectors=vectors, inv_norms=inv_norms, dim=dim, metric=metric)
+            if d_inter < cd:
+                good = False
+                break
+        if good:
+            out_sel[sel] = cid
+            sel += 1
+        else:
+            pruned_buf[n_pruned] = cid
+            n_pruned += 1
+    p_idx = 0
+    while sel < max_m and p_idx < n_pruned:
+        out_sel[sel] = pruned_buf[p_idx]
+        sel += 1
+        p_idx += 1
+    return sel
+
+
+def _shrink_neighbor(nb, new_u, level, max_m, vectors, inv_norms, node_meta, links0, upper_links, dim, metric, m0, m_stride) -> None:
+    deg = _layer_deg(node_meta=node_meta, upper_links=upper_links, u=nb, level=level, m_stride=m_stride)
+    total = deg + 1
+    c_ids_buf = [0] * total
+    c_dst_buf = [0.0] * total
+    c_ids = span(c_ids_buf, 0, total)
+    c_dst = span(c_dst_buf, 0, total)
+    for k in range(deg):
+        other = _layer_nbr(node_meta=node_meta, links0=links0, upper_links=upper_links, u=nb, level=level, k=k, m0=m0, m_stride=m_stride)
+        c_ids[k] = other
+        c_dst[k] = _dist_nodes(u=nb, v=other, vectors=vectors, inv_norms=inv_norms, dim=dim, metric=metric)
+    c_ids[deg] = new_u
+    c_dst[deg] = _dist_nodes(u=nb, v=new_u, vectors=vectors, inv_norms=inv_norms, dim=dim, metric=metric)
+    _sort_ascending(ids=mut(c_ids), dists=mut(c_dst), n=total)
+    sel_buf = [0] * max_m
+    sel = span(sel_buf, 0, max_m)
+    n_sel = _select_heuristic(
+        cand_ids=c_ids, cand_dists=c_dst, n_cand=total, max_m=max_m,
+        vectors=vectors, inv_norms=inv_norms, dim=dim, metric=metric, out_sel=mut(sel),
+    )
+    _layer_write_nbrs(
+        node_meta=mut(node_meta), links0=mut(links0), upper_links=mut(upper_links),
+        u=nb, level=level, src_ids=sel, count=n_sel, m0=m0, m_stride=m_stride,
+    )
+
+
+def _connect_at_layer(
+    nid, level, cand_ids, cand_dists, n_cand, max_m,
+    vectors, inv_norms, node_meta, links0, upper_links, dim, metric, m0, m_stride,
+) -> None:
+    sel_buf = [0] * max_m
+    sel = span(sel_buf, 0, max_m)
+    n_sel = _select_heuristic(
+        cand_ids=cand_ids, cand_dists=cand_dists, n_cand=n_cand, max_m=max_m,
+        vectors=vectors, inv_norms=inv_norms, dim=dim, metric=metric, out_sel=mut(sel),
+    )
+    _layer_write_nbrs(
+        node_meta=mut(node_meta), links0=mut(links0), upper_links=mut(upper_links),
+        u=nid, level=level, src_ids=sel, count=n_sel, m0=m0, m_stride=m_stride,
+    )
+    for i in range(n_sel):
+        nb = sel[i]
+        if _layer_has_nbr(node_meta=node_meta, links0=links0, upper_links=upper_links, u=nb, level=level, target=nid, m0=m0, m_stride=m_stride):
+            continue
+        deg = _layer_deg(node_meta=node_meta, upper_links=upper_links, u=nb, level=level, m_stride=m_stride)
+        if deg < max_m:
+            _layer_append_nbr(
+                node_meta=mut(node_meta), links0=mut(links0), upper_links=mut(upper_links),
+                u=nb, level=level, nb=nid, m0=m0, m_stride=m_stride,
+            )
+        else:
+            _shrink_neighbor(
+                nb=nb, new_u=nid, level=level, max_m=max_m,
+                vectors=vectors, inv_norms=inv_norms, node_meta=mut(node_meta),
+                links0=mut(links0), upper_links=mut(upper_links),
+                dim=dim, metric=metric, m0=m0, m_stride=m_stride,
+            )
+
+
+# --- Public pure Pa API ---
+
+def hnsw_init(hdr, dim, m, m0, metric, seed, capacity, upper_cap) -> int:
+    if len(hdr) < 12 or dim <= 0 or m < 2 or m0 < m or metric < 0 or metric > 2 or capacity <= 0 or upper_cap < 0:
+        return -1
+    hdr[0] = 0
+    hdr[1] = -1
+    hdr[2] = -1
+    hdr[3] = dim
+    hdr[4] = m
+    hdr[5] = m0
+    hdr[6] = metric
+    hdr[7] = (seed & 4611686018427387903) | 1
+    hdr[8] = 0
+    hdr[9] = upper_cap
+    hdr[10] = 0
+    hdr[11] = capacity
+    return 0
+
+
+def _store_new_node(nid, level, ext_id, vec, vec_off, q_inv, hdr, vectors, inv_norms, node_meta, deleted, upper_links) -> None:
+    dim = hdr[3]
+    m_stride = hdr[4] + 1
+    vbase = nid * dim
+    for i in range(dim):
+        vectors[vbase + i] = vec[vec_off + i]
+    inv_norms[nid] = f32(q_inv)
+    deleted[nid] = u8(0)
+    node_meta[nid * 4 + 0] = ext_id
+    node_meta[nid * 4 + 1] = level
+    node_meta[nid * 4 + 2] = 0
+    if level > 0:
+        upper_used = hdr[8]
+        node_meta[nid * 4 + 3] = upper_used
+        for l in range(level):
+            upper_links[(upper_used + l) * m_stride] = 0
+        hdr[8] = upper_used + level
+    else:
+        node_meta[nid * 4 + 3] = -1
+    hdr[0] = nid + 1
+
+
+def _link_from_level(
+    nid, top_l, vec, vec_off, q_inv, ef_construction, ep_init, ep_dist_init,
+    hdr, vectors, inv_norms, node_meta, links0, upper_links, visited,
+) -> None:
+    dim = hdr[3]
+    m = hdr[4]
+    m0 = hdr[5]
+    metric = hdr[6]
+    m_stride = m + 1
+    ef_buf = max(ef_construction, m0)
+    cand_ids_buf = [0] * (ef_buf + 1)
+    cand_dst_buf = [0.0] * (ef_buf + 1)
+    cand_ids = span(cand_ids_buf, 0, ef_buf + 1)
+    cand_dst = span(cand_dst_buf, 0, ef_buf + 1)
+
+    ep = ep_init
+    ep_dist = ep_dist_init
+    l = top_l
+    while l >= 0:
+        n_cand = _search_layer(
+            q=vec, q_off=vec_off, q_inv=q_inv, hdr=mut(hdr), vectors=vectors, inv_norms=inv_norms,
+            node_meta=node_meta, links0=links0, upper_links=upper_links, visited=mut(visited),
+            ep=ep, ep_dist=ep_dist, ef=ef_construction, level=l, out_ids=mut(cand_ids), out_dists=mut(cand_dst),
+        )
+        _connect_at_layer(
+            nid=nid, level=l, cand_ids=cand_ids, cand_dists=cand_dst, n_cand=n_cand,
+            max_m=(m0 if l == 0 else m), vectors=vectors, inv_norms=inv_norms, node_meta=mut(node_meta),
+            links0=mut(links0), upper_links=mut(upper_links), dim=dim, metric=metric, m0=m0, m_stride=m_stride,
+        )
+        if n_cand > 0:
+            ep = cand_ids[0]
+            ep_dist = cand_dst[0]
+        l -= 1
+
+
+def _insert_node_at_offset(
+    vec, vec_off, ext_id, ef_construction,
+    hdr, vectors, inv_norms, node_meta, deleted, links0, upper_links, visited,
+) -> int:
+    n_nodes = hdr[0]
+    dim = hdr[3]
+    if n_nodes >= hdr[11] or ef_construction < 1 or not _all_finite_f32(arr=vec, start=vec_off, count=dim):
+        return -1
+
+    level = _sample_level(hdr=mut(hdr))
+    if level > 0 and hdr[8] + level > hdr[9]:
+        return -2
+
+    q_inv = _vec_inv_norm(arr=vec, start=vec_off, dim=dim)
+    _store_new_node(
+        nid=n_nodes, level=level, ext_id=ext_id, vec=vec, vec_off=vec_off, q_inv=q_inv,
+        hdr=mut(hdr), vectors=mut(vectors), inv_norms=mut(inv_norms),
+        node_meta=mut(node_meta), deleted=mut(deleted), upper_links=mut(upper_links),
+    )
+
+    ep = hdr[1]
+    max_lvl = hdr[2]
+    if ep < 0:
+        hdr[1] = n_nodes
+        hdr[2] = level
+        return n_nodes
+
+    m0 = hdr[5]
+    metric = hdr[6]
+    m_stride = hdr[4] + 1
+    ep_dist = _dist_query_node(q=vec, q_off=vec_off, q_inv=q_inv, vectors=vectors, inv_norms=inv_norms, nid=ep, dim=dim, metric=metric)
+    gh = _descend_to_level(
+        q=vec, q_off=vec_off, q_inv=q_inv, vectors=vectors, inv_norms=inv_norms,
+        node_meta=node_meta, links0=links0, upper_links=upper_links,
+        ep=ep, ep_dist=ep_dist, start_level=max_lvl, target_level=level,
+        dim=dim, metric=metric, m0=m0, m_stride=m_stride,
+    )
+    _link_from_level(
+        nid=n_nodes, top_l=min(level, max_lvl), vec=vec, vec_off=vec_off, q_inv=q_inv,
+        ef_construction=ef_construction, ep_init=gh.node, ep_dist_init=gh.dist,
+        hdr=mut(hdr), vectors=vectors, inv_norms=inv_norms, node_meta=mut(node_meta),
+        links0=mut(links0), upper_links=mut(upper_links), visited=mut(visited),
+    )
+    if level > max_lvl:
+        hdr[1] = n_nodes
+        hdr[2] = level
+    return n_nodes
+
+
+def hnsw_add_one(
+    vec, ext_id, ef_construction,
+    hdr, vectors, inv_norms, node_meta, deleted, links0, upper_links, visited,
+) -> int:
+    if not _buffers_valid(hdr=hdr, vectors=vectors, inv_norms=inv_norms, node_meta=node_meta, deleted=deleted, links0=links0, upper_links=upper_links, visited=visited):
+        return -1
+    if len(vec) != hdr[3]:
+        return -1
+    return _insert_node_at_offset(
+        vec=vec, vec_off=0, ext_id=ext_id, ef_construction=ef_construction,
+        hdr=mut(hdr), vectors=mut(vectors), inv_norms=mut(inv_norms), node_meta=mut(node_meta),
+        deleted=mut(deleted), links0=mut(links0), upper_links=mut(upper_links), visited=mut(visited),
+    )
+
+
+def hnsw_add_batch(
+    vecs, ext_ids, n_add, ef_construction,
+    hdr, vectors, inv_norms, node_meta, deleted, links0, upper_links, visited,
+) -> int:
+    if not _buffers_valid(hdr=hdr, vectors=vectors, inv_norms=inv_norms, node_meta=node_meta, deleted=deleted, links0=links0, upper_links=upper_links, visited=visited):
+        return -1
+    dim = hdr[3]
+    if n_add < 0 or len(vecs) != n_add * dim or len(ext_ids) != n_add or hdr[0] + n_add > hdr[11]:
+        return -1
+    for i in range(n_add):
+        rc = _insert_node_at_offset(
+            vec=vecs, vec_off=i * dim, ext_id=ext_ids[i], ef_construction=ef_construction,
+            hdr=mut(hdr), vectors=mut(vectors), inv_norms=mut(inv_norms), node_meta=mut(node_meta),
+            deleted=mut(deleted), links0=mut(links0), upper_links=mut(upper_links), visited=mut(visited),
+        )
+        if rc < 0:
+            return rc
+    return n_add
+
+
+def _collect_active_results(cand_ids, cand_dst, n_cand, k, metric, node_meta, deleted, out_ids, out_dists, out_off) -> int:
+    found = 0
+    for i in range(n_cand):
+        if found >= k:
+            break
+        nid = cand_ids[i]
+        if int(deleted[nid]) != 0:
+            continue
+        out_ids[out_off + found] = node_meta[nid * 4 + 0]
+        d = cand_dst[i]
+        if metric == 0:
+            d = sqrt(d) if d > 0.0 else 0.0
+        out_dists[out_off + found] = d
+        found += 1
+    return found
+
+
+def _search_one_at_offset(
+    q, q_off, k, ef_search,
+    hdr, vectors, inv_norms, node_meta, deleted, links0, upper_links, visited,
+    out_ids, out_dists, out_off,
+) -> int:
+    ep = hdr[1]
+    dim = hdr[3]
+    if hdr[0] == 0 or ep < 0:
+        return 0
+    if not _all_finite_f32(arr=q, start=q_off, count=dim):
+        return -1
+
+    m0 = hdr[5]
+    metric = hdr[6]
+    m_stride = hdr[4] + 1
+    q_inv = _vec_inv_norm(arr=q, start=q_off, dim=dim)
+    ep_dist = _dist_query_node(q=q, q_off=q_off, q_inv=q_inv, vectors=vectors, inv_norms=inv_norms, nid=ep, dim=dim, metric=metric)
+    gh = _descend_to_level(
+        q=q, q_off=q_off, q_inv=q_inv, vectors=vectors, inv_norms=inv_norms,
+        node_meta=node_meta, links0=links0, upper_links=upper_links,
+        ep=ep, ep_dist=ep_dist, start_level=hdr[2], target_level=0,
+        dim=dim, metric=metric, m0=m0, m_stride=m_stride,
+    )
+
+    ef = max(ef_search, k)
+    cand_ids_buf = [0] * (ef + 1)
+    cand_dst_buf = [0.0] * (ef + 1)
+    cand_ids = span(cand_ids_buf, 0, ef + 1)
+    cand_dst = span(cand_dst_buf, 0, ef + 1)
+    n_cand = _search_layer(
+        q=q, q_off=q_off, q_inv=q_inv, hdr=mut(hdr), vectors=vectors, inv_norms=inv_norms,
+        node_meta=node_meta, links0=links0, upper_links=upper_links, visited=mut(visited),
+        ep=gh.node, ep_dist=gh.dist, ef=ef, level=0, out_ids=mut(cand_ids), out_dists=mut(cand_dst),
+    )
+    return _collect_active_results(
+        cand_ids=cand_ids, cand_dst=cand_dst, n_cand=n_cand, k=k, metric=metric,
+        node_meta=node_meta, deleted=deleted, out_ids=mut(out_ids), out_dists=mut(out_dists), out_off=out_off,
+    )
+
+
+def hnsw_search_one(
+    query, k, ef_search,
+    hdr, vectors, inv_norms, node_meta, deleted, links0, upper_links, visited,
+    out_ids, out_dists,
+) -> int:
+    if not _buffers_valid(hdr=hdr, vectors=vectors, inv_norms=inv_norms, node_meta=node_meta, deleted=deleted, links0=links0, upper_links=upper_links, visited=visited):
+        return -1
+    if k <= 0 or ef_search < 1 or len(query) != hdr[3] or len(out_ids) < k or len(out_dists) < k:
+        return -1
+    return _search_one_at_offset(
+        q=query, q_off=0, k=k, ef_search=ef_search,
+        hdr=mut(hdr), vectors=vectors, inv_norms=inv_norms, node_meta=node_meta,
+        deleted=deleted, links0=links0, upper_links=upper_links, visited=mut(visited),
+        out_ids=mut(out_ids), out_dists=mut(out_dists), out_off=0,
+    )
+
+
+def hnsw_search_batch(
+    queries, n_queries, k, ef_search,
+    hdr, vectors, inv_norms, node_meta, deleted, links0, upper_links, visited,
+    out_ids, out_dists, out_counts,
+) -> int:
+    if not _buffers_valid(hdr=hdr, vectors=vectors, inv_norms=inv_norms, node_meta=node_meta, deleted=deleted, links0=links0, upper_links=upper_links, visited=visited):
+        return -1
+    dim = hdr[3]
+    if n_queries < 0 or k <= 0 or ef_search < 1 or len(queries) != n_queries * dim:
+        return -1
+    if len(out_ids) != n_queries * k or len(out_dists) != n_queries * k or len(out_counts) != n_queries:
+        return -1
+    for i in range(n_queries):
+        got = _search_one_at_offset(
+            q=queries, q_off=i * dim, k=k, ef_search=ef_search,
+            hdr=mut(hdr), vectors=vectors, inv_norms=inv_norms, node_meta=node_meta,
+            deleted=deleted, links0=links0, upper_links=upper_links, visited=mut(visited),
+            out_ids=mut(out_ids), out_dists=mut(out_dists), out_off=i * k,
+        )
+        if got < 0:
+            return -1
+        out_counts[i] = got
+    return n_queries
+
+
+def hnsw_mark_deleted(hdr, node_meta, deleted, ext_id) -> int:
+    if len(hdr) < 12 or hdr[0] < 0 or len(node_meta) < hdr[0] * 4 or len(deleted) < hdr[0]:
+        return -1
+    n_nodes = hdr[0]
+    for i in range(n_nodes):
+        if node_meta[i * 4 + 0] == ext_id:
+            deleted[i] = u8(1)
+            return 1
+    return 0
+
+
+def hnsw_stats(hdr, deleted) -> HnswStats:
+    if len(hdr) < 12 or hdr[0] < 0 or len(deleted) < hdr[0]:
+        return HnswStats(n_nodes=0, active_nodes=0, max_level=-1, upper_used=0, valid=False)
+    n_nodes = hdr[0]
+    active = 0
+    for i in range(n_nodes):
+        if int(deleted[i]) == 0:
+            active += 1
+    return HnswStats(n_nodes=n_nodes, active_nodes=active, max_level=hdr[2], upper_used=hdr[8], valid=True)

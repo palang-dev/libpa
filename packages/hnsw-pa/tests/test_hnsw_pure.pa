@@ -1,0 +1,70 @@
+# Pure Pa standalone test for hnsw-pa.
+from hnsw import hnsw_add_one, hnsw_init, hnsw_mark_deleted, hnsw_search_one, hnsw_stats
+
+
+def _make_vec(seed, dim, out) -> None:
+    for i in range(dim):
+        out[i] = f32(sin(float(seed * 7 + i * 3) * 0.37))
+
+
+def _check_query(dim, hdr, vecs, inv, meta, dels, l0, up, vis) -> int:
+    tmp_buf = [f32(0.0)] * dim
+    tmp = span(tmp_buf, 0, dim)
+    _make_vec(seed=15, dim=dim, out=mut(tmp))
+    oids_buf = [0] * 3
+    odst_buf = [0.0] * 3
+    oids = span(oids_buf, 0, 3)
+    odst = span(odst_buf, 0, 3)
+    got = hnsw_search_one(
+        query=tmp, k=3, ef_search=24, hdr=mut(hdr), vectors=vecs, inv_norms=inv,
+        node_meta=meta, deleted=dels, links0=l0, upper_links=up, visited=mut(vis),
+        out_ids=mut(oids), out_dists=mut(odst),
+    )
+    if got != 3 or oids[0] != 114 or odst[0] > 1e-5:
+        return 3
+    if hnsw_mark_deleted(hdr=hdr, node_meta=meta, deleted=mut(dels), ext_id=114) != 1:
+        return 4
+    st = hnsw_stats(hdr=hdr, deleted=dels)
+    if not st.valid or st.n_nodes != 30 or st.active_nodes != 29:
+        return 5
+    return 0
+
+
+def main() -> int:
+    dim = 8
+    m = 8
+    m0 = 16
+    cap = 64
+    ucap = 32
+    hdr_buf = [0] * 12
+    vecs_buf = [f32(0.0)] * (cap * dim)
+    inv_buf = [f32(0.0)] * cap
+    meta_buf = [0] * (cap * 4)
+    del_buf = [u8(0)] * cap
+    l0_buf = [0] * (cap * m0)
+    up_buf = [0] * (ucap * (m + 1))
+    vis_buf = [0] * cap
+    hdr = span(hdr_buf, 0, 12)
+    vecs = span(vecs_buf, 0, cap * dim)
+    inv = span(inv_buf, 0, cap)
+    meta = span(meta_buf, 0, cap * 4)
+    dels = span(del_buf, 0, cap)
+    l0 = span(l0_buf, 0, cap * m0)
+    up = span(up_buf, 0, ucap * (m + 1))
+    vis = span(vis_buf, 0, cap)
+    if hnsw_init(hdr=mut(hdr), dim=dim, m=m, m0=m0, metric=0, seed=42, capacity=cap, upper_cap=ucap) != 0:
+        return 1
+    tmp_buf = [f32(0.0)] * dim
+    tmp = span(tmp_buf, 0, dim)
+    for i in range(30):
+        _make_vec(seed=i + 1, dim=dim, out=mut(tmp))
+        if hnsw_add_one(
+            vec=tmp, ext_id=100 + i, ef_construction=32, hdr=mut(hdr), vectors=mut(vecs),
+            inv_norms=mut(inv), node_meta=mut(meta), deleted=mut(dels), links0=mut(l0), upper_links=mut(up), visited=mut(vis),
+        ) < 0:
+            return 2
+    rc = _check_query(dim=dim, hdr=mut(hdr), vecs=vecs, inv=inv, meta=meta, dels=mut(dels), l0=l0, up=up, vis=mut(vis))
+    if rc != 0:
+        return rc
+    print("pure pa hnsw tests ok")
+    return 0
