@@ -1,0 +1,602 @@
+# Pure Pa CSR Graph Shortest-Path Engine (zero Python runtime dependencies)
+# Algorithms:
+#   - CSR validation & O(V + E) counting-sort CSR builder
+#   - Indexed binary min-heap with O(1) generation-tagged scratch reset
+#   - Point-to-point Dijkstra (early exit + path reconstruction)
+#   - Point-to-point A* (Euclidean 2D & Haversine Great-Circle meters)
+#   - Single-source all-targets (SSSP) & Multi-source Voronoi Dijkstra
+#   - Bounded-radius (isochrone) reachability sorted by distance
+#   - Batch OD-pair Dijkstra & A* reusing one scratch buffer
+
+
+@struct
+class CSRGraphView:
+    indptr: span[int]
+    indices: span[int]
+    weights: span[float]
+    num_nodes: int
+
+
+@struct
+class CoordsView:
+    xs: span[float]
+    ys: span[float]
+    metric: int
+    scale: float
+
+
+@struct
+class SearchScratch:
+    dist: span[float]
+    parent: span[int]
+    seen: span[int]
+    heap_node: span[int]
+    heap_prio: span[float]
+    heap_pos: span[int]
+
+
+@struct
+class PathResult:
+    distance: float
+    path_len: int
+    expanded: int
+
+
+def validate_csr(g) -> int:
+    n = g.num_nodes
+    if n < 0 or len(g.indptr) != n + 1 or len(g.indices) != len(g.weights):
+        return -1
+    m = len(g.indices)
+    if g.indptr[0] != 0 or g.indptr[n] != m:
+        return -2
+    for i in range(n):
+        if g.indptr[i] < 0 or g.indptr[i] > g.indptr[i + 1]:
+            return -2
+    for e in range(m):
+        v = g.indices[e]
+        w = g.weights[e]
+        if v < 0 or v >= n:
+            return -3
+        if not isfinite(w) or w < 0.0:
+            return -4
+    return 0
+
+
+def validate_scratch(scratch, num_nodes) -> int:
+    if num_nodes < 0:
+        return -1
+    if len(scratch.dist) < num_nodes or len(scratch.parent) < num_nodes:
+        return -1
+    if len(scratch.seen) < num_nodes or len(scratch.heap_node) < num_nodes:
+        return -1
+    if len(scratch.heap_prio) < num_nodes or len(scratch.heap_pos) < num_nodes:
+        return -1
+    return 0
+
+
+def validate_coords(coords, num_nodes) -> int:
+    if len(coords.xs) < num_nodes or len(coords.ys) < num_nodes:
+        return -1
+    if coords.metric != 0 and coords.metric != 1:
+        return -2
+    if not isfinite(coords.scale) or coords.scale < 0.0:
+        return -3
+    for i in range(num_nodes):
+        if not isfinite(coords.xs[i]) or not isfinite(coords.ys[i]):
+            return -4
+    return 0
+
+
+def _count_edge_degrees(num_nodes, src_edges, dst_edges, edge_weights, undirected, out_indptr) -> int:
+    m = len(src_edges)
+    for i in range(num_nodes + 1):
+        out_indptr[i] = 0
+    for e in range(m):
+        u = src_edges[e]
+        v = dst_edges[e]
+        w = edge_weights[e]
+        if u < 0 or u >= num_nodes or v < 0 or v >= num_nodes:
+            return -3
+        if not isfinite(w) or w < 0.0:
+            return -4
+        out_indptr[u + 1] = out_indptr[u + 1] + 1
+        if undirected != 0:
+            out_indptr[v + 1] = out_indptr[v + 1] + 1
+    for i in range(1, num_nodes + 1):
+        out_indptr[i] = out_indptr[i - 1] + out_indptr[i]
+    return 0
+
+
+def build_csr(num_nodes, src_edges, dst_edges, edge_weights, undirected, out_indptr, out_indices, out_weights) -> int:
+    m = len(src_edges)
+    if num_nodes < 0 or len(dst_edges) != m or len(edge_weights) != m:
+        return -1
+    total = m * 2 if undirected != 0 else m
+    if len(out_indptr) != num_nodes + 1 or len(out_indices) != total or len(out_weights) != total:
+        return -2
+    err = _count_edge_degrees(
+        num_nodes=num_nodes,
+        src_edges=src_edges,
+        dst_edges=dst_edges,
+        edge_weights=edge_weights,
+        undirected=undirected,
+        out_indptr=mut(out_indptr),
+    )
+    if err != 0:
+        return err
+    cursor = [0] * num_nodes
+    for i in range(num_nodes):
+        cursor[i] = out_indptr[i]
+    for e in range(m):
+        u = src_edges[e]
+        v = dst_edges[e]
+        w = edge_weights[e]
+        pos = cursor[u]
+        out_indices[pos] = v
+        out_weights[pos] = w
+        cursor[u] = pos + 1
+        if undirected != 0:
+            rpos = cursor[v]
+            out_indices[rpos] = u
+            out_weights[rpos] = w
+            cursor[v] = rpos + 1
+    return total
+
+
+def _heap_sift_up(scratch, idx) -> None:
+    hn = scratch.heap_node
+    hp = scratch.heap_prio
+    hpos = scratch.heap_pos
+    cur = idx
+    node = hn[cur]
+    prio = hp[cur]
+    while cur > 0:
+        p = (cur - 1) >> 2
+        p_prio = hp[p]
+        if p_prio <= prio:
+            break
+        p_node = hn[p]
+        hn[cur] = p_node
+        hp[cur] = p_prio
+        hpos[p_node] = cur
+        cur = p
+    hn[cur] = node
+    hp[cur] = prio
+    hpos[node] = cur
+
+
+def _best_child_4(hp, c0, h_size) -> int:
+    best = c0
+    best_prio = hp[c0]
+    if c0 + 3 < h_size:
+        p1 = hp[c0 + 1]
+        if p1 < best_prio:
+            best = c0 + 1
+            best_prio = p1
+        p2 = hp[c0 + 2]
+        if p2 < best_prio:
+            best = c0 + 2
+            best_prio = p2
+        if hp[c0 + 3] < best_prio:
+            best = c0 + 3
+        return best
+    c = c0 + 1
+    while c < h_size:
+        cp = hp[c]
+        if cp < best_prio:
+            best = c
+            best_prio = cp
+        c = c + 1
+    return best
+
+
+def _heap_sift_down(scratch, idx, h_size) -> None:
+    hn = scratch.heap_node
+    hp = scratch.heap_prio
+    hpos = scratch.heap_pos
+    cur = idx
+    node = hn[cur]
+    prio = hp[cur]
+    while True:
+        c0 = (cur << 2) + 1
+        if c0 >= h_size:
+            break
+        best = _best_child_4(hp, c0, h_size)
+        best_prio = hp[best]
+        if prio <= best_prio:
+            break
+        b_node = hn[best]
+        hn[cur] = b_node
+        hp[cur] = best_prio
+        hpos[b_node] = cur
+        cur = best
+    hn[cur] = node
+    hp[cur] = prio
+    hpos[node] = cur
+
+
+def _heap_push(scratch, h_size, node, prio) -> int:
+    scratch.heap_node[h_size] = node
+    scratch.heap_prio[h_size] = prio
+    scratch.heap_pos[node] = h_size
+    _heap_sift_up(mut(scratch), h_size)
+    return h_size + 1
+
+
+def _heap_pop_root(scratch, h_size) -> int:
+    root = scratch.heap_node[0]
+    scratch.heap_pos[root] = -1
+    new_size = h_size - 1
+    if new_size > 0:
+        last_node = scratch.heap_node[new_size]
+        scratch.heap_node[0] = last_node
+        scratch.heap_prio[0] = scratch.heap_prio[new_size]
+        scratch.heap_pos[last_node] = 0
+        _heap_sift_down(mut(scratch), 0, new_size)
+    return root
+
+
+def _heap_relax(scratch, h_size, v, prio) -> int:
+    pos = scratch.heap_pos[v]
+    if pos >= 0:
+        scratch.heap_prio[pos] = prio
+        _heap_sift_up(mut(scratch), pos)
+        return h_size
+    return _heap_push(scratch=mut(scratch), h_size=h_size, node=v, prio=prio)
+
+
+def _heuristic(coords, u, dst) -> float:
+    if coords.scale == 0.0:
+        return 0.0
+    if coords.metric == 0:
+        dx = coords.xs[u] - coords.xs[dst]
+        dy = coords.ys[u] - coords.ys[dst]
+        return hypot(dx, dy) * coords.scale
+    deg2rad = 0.017453292519943295
+    lat1 = coords.xs[u] * deg2rad
+    lat2 = coords.xs[dst] * deg2rad
+    dlat = lat2 - lat1
+    dlon = (coords.ys[dst] - coords.ys[u]) * deg2rad
+    s1 = sin(dlat * 0.5)
+    s2 = sin(dlon * 0.5)
+    a = s1 * s1 + cos(lat1) * cos(lat2) * s2 * s2
+    if a < 0.0:
+        a = 0.0
+    if a > 1.0:
+        a = 1.0
+    return 12742017.6 * asin(sqrt(a)) * coords.scale
+
+
+def reconstruct_path(parent, num_nodes, src, dst, out_path) -> int:
+    cur = dst
+    plen = 1
+    while cur != src:
+        p = parent[cur]
+        if p < 0 or p >= num_nodes or plen >= num_nodes:
+            return 0
+        cur = p
+        plen = plen + 1
+    if len(out_path) >= plen:
+        cur = dst
+        for step in range(plen):
+            out_path[plen - 1 - step] = cur
+            if cur != src:
+                cur = parent[cur]
+    return plen
+
+
+def _relax_dijkstra_neighbors(g, u, gen, scratch, h_size) -> int:
+    indices = g.indices
+    weights = g.weights
+    seen = scratch.seen
+    dist = scratch.dist
+    parent = scratch.parent
+    d_u = dist[u]
+    start = g.indptr[u]
+    end = g.indptr[u + 1]
+    hs = h_size
+    for e in range(start, end):
+        v = indices[e]
+        nd = d_u + weights[e]
+        if seen[v] != gen:
+            seen[v] = gen
+            dist[v] = nd
+            parent[v] = u
+            hs = _heap_push(scratch=mut(scratch), h_size=hs, node=v, prio=nd)
+        elif nd < dist[v]:
+            dist[v] = nd
+            parent[v] = u
+            hs = _heap_relax(scratch=mut(scratch), h_size=hs, v=v, prio=nd)
+    return hs
+
+
+def dijkstra_p2p(g, src, dst, gen, scratch, out_path) -> PathResult:
+    n = g.num_nodes
+    if src < 0 or src >= n or dst < 0 or dst >= n:
+        return PathResult(distance=-2.0, path_len=0, expanded=0)
+    if src == dst:
+        if len(out_path) >= 1:
+            out_path[0] = src
+        return PathResult(distance=0.0, path_len=1, expanded=1)
+    scratch.seen[src] = gen
+    scratch.dist[src] = 0.0
+    scratch.parent[src] = -1
+    h_size = _heap_push(scratch=mut(scratch), h_size=0, node=src, prio=0.0)
+    expanded = 0
+    while h_size > 0:
+        u = _heap_pop_root(mut(scratch), h_size)
+        h_size = h_size - 1
+        expanded = expanded + 1
+        if u == dst:
+            plen = reconstruct_path(
+                parent=scratch.parent,
+                num_nodes=n,
+                src=src,
+                dst=dst,
+                out_path=mut(out_path),
+            )
+            return PathResult(distance=scratch.dist[dst], path_len=plen, expanded=expanded)
+        h_size = _relax_dijkstra_neighbors(
+            g=g,
+            u=u,
+            gen=gen,
+            scratch=mut(scratch),
+            h_size=h_size,
+        )
+    return PathResult(distance=-1.0, path_len=0, expanded=expanded)
+
+
+def _relax_astar_neighbors(g, coords, u, dst, gen, scratch, h_size) -> int:
+    indices = g.indices
+    weights = g.weights
+    seen = scratch.seen
+    dist = scratch.dist
+    parent = scratch.parent
+    d_u = dist[u]
+    start = g.indptr[u]
+    end = g.indptr[u + 1]
+    hs = h_size
+    for e in range(start, end):
+        v = indices[e]
+        nd = d_u + weights[e]
+        if seen[v] != gen:
+            seen[v] = gen
+            dist[v] = nd
+            parent[v] = u
+            f = nd + _heuristic(coords, v, dst)
+            hs = _heap_push(scratch=mut(scratch), h_size=hs, node=v, prio=f)
+        elif nd < dist[v]:
+            dist[v] = nd
+            parent[v] = u
+            f = nd + _heuristic(coords, v, dst)
+            hs = _heap_relax(scratch=mut(scratch), h_size=hs, v=v, prio=f)
+    return hs
+
+
+def astar_p2p(g, coords, src, dst, gen, scratch, out_path) -> PathResult:
+    n = g.num_nodes
+    if src < 0 or src >= n or dst < 0 or dst >= n:
+        return PathResult(distance=-2.0, path_len=0, expanded=0)
+    if src == dst:
+        if len(out_path) >= 1:
+            out_path[0] = src
+        return PathResult(distance=0.0, path_len=1, expanded=1)
+    scratch.seen[src] = gen
+    scratch.dist[src] = 0.0
+    scratch.parent[src] = -1
+    h0 = _heuristic(coords, src, dst)
+    h_size = _heap_push(scratch=mut(scratch), h_size=0, node=src, prio=h0)
+    expanded = 0
+    while h_size > 0:
+        u = _heap_pop_root(mut(scratch), h_size)
+        h_size = h_size - 1
+        expanded = expanded + 1
+        if u == dst:
+            plen = reconstruct_path(
+                parent=scratch.parent,
+                num_nodes=n,
+                src=src,
+                dst=dst,
+                out_path=mut(out_path),
+            )
+            return PathResult(distance=scratch.dist[dst], path_len=plen, expanded=expanded)
+        h_size = _relax_astar_neighbors(
+            g=g,
+            coords=coords,
+            u=u,
+            dst=dst,
+            gen=gen,
+            scratch=mut(scratch),
+            h_size=h_size,
+        )
+    return PathResult(distance=-1.0, path_len=0, expanded=expanded)
+
+
+def dijkstra_sssp(g, src, gen, scratch) -> int:
+    n = g.num_nodes
+    if src < 0 or src >= n:
+        return -1
+    for i in range(n):
+        scratch.dist[i] = -1.0
+        scratch.parent[i] = -1
+    scratch.seen[src] = gen
+    scratch.dist[src] = 0.0
+    h_size = _heap_push(scratch=mut(scratch), h_size=0, node=src, prio=0.0)
+    expanded = 0
+    while h_size > 0:
+        u = _heap_pop_root(mut(scratch), h_size)
+        h_size = h_size - 1
+        expanded = expanded + 1
+        h_size = _relax_dijkstra_neighbors(
+            g=g,
+            u=u,
+            gen=gen,
+            scratch=mut(scratch),
+            h_size=h_size,
+        )
+    return expanded
+
+
+def _relax_multi_source(g, u, gen, scratch, out_nearest_src, h_size) -> int:
+    d_u = scratch.dist[u]
+    src_u = out_nearest_src[u]
+    start = g.indptr[u]
+    end = g.indptr[u + 1]
+    hs = h_size
+    for e in range(start, end):
+        v = g.indices[e]
+        nd = d_u + g.weights[e]
+        if scratch.seen[v] != gen:
+            scratch.seen[v] = gen
+            scratch.dist[v] = nd
+            scratch.parent[v] = u
+            out_nearest_src[v] = src_u
+            hs = _heap_push(scratch=mut(scratch), h_size=hs, node=v, prio=nd)
+        elif nd < scratch.dist[v]:
+            scratch.dist[v] = nd
+            scratch.parent[v] = u
+            out_nearest_src[v] = src_u
+            hs = _heap_relax(scratch=mut(scratch), h_size=hs, v=v, prio=nd)
+    return hs
+
+
+def dijkstra_multi_source(g, sources, gen, scratch, out_nearest_src) -> int:
+    n = g.num_nodes
+    if len(out_nearest_src) < n:
+        return -1
+    for i in range(n):
+        scratch.dist[i] = -1.0
+        scratch.parent[i] = -1
+        out_nearest_src[i] = -1
+    h_size = 0
+    for i in range(len(sources)):
+        s = sources[i]
+        if s < 0 or s >= n:
+            return -2
+        if scratch.seen[s] != gen:
+            scratch.seen[s] = gen
+            scratch.dist[s] = 0.0
+            out_nearest_src[s] = s
+            h_size = _heap_push(scratch=mut(scratch), h_size=h_size, node=s, prio=0.0)
+    expanded = 0
+    while h_size > 0:
+        u = _heap_pop_root(mut(scratch), h_size)
+        h_size = h_size - 1
+        expanded = expanded + 1
+        h_size = _relax_multi_source(
+            g=g,
+            u=u,
+            gen=gen,
+            scratch=mut(scratch),
+            out_nearest_src=mut(out_nearest_src),
+            h_size=h_size,
+        )
+    return expanded
+
+
+def _relax_bounded_neighbors(g, u, max_dist, gen, scratch, h_size) -> int:
+    d_u = scratch.dist[u]
+    start = g.indptr[u]
+    end = g.indptr[u + 1]
+    hs = h_size
+    for e in range(start, end):
+        v = g.indices[e]
+        nd = d_u + g.weights[e]
+        if nd > max_dist:
+            continue
+        if scratch.seen[v] != gen:
+            scratch.seen[v] = gen
+            scratch.dist[v] = nd
+            scratch.parent[v] = u
+            hs = _heap_push(scratch=mut(scratch), h_size=hs, node=v, prio=nd)
+        elif nd < scratch.dist[v]:
+            scratch.dist[v] = nd
+            scratch.parent[v] = u
+            hs = _heap_relax(scratch=mut(scratch), h_size=hs, v=v, prio=nd)
+    return hs
+
+
+def dijkstra_reachable_within(g, src, max_dist, gen, scratch, out_nodes, out_dists) -> int:
+    n = g.num_nodes
+    if src < 0 or src >= n or not isfinite(max_dist) or max_dist < 0.0:
+        return -1
+    cap = len(out_nodes)
+    if len(out_dists) != cap:
+        return -2
+    scratch.seen[src] = gen
+    scratch.dist[src] = 0.0
+    scratch.parent[src] = -1
+    h_size = _heap_push(scratch=mut(scratch), h_size=0, node=src, prio=0.0)
+    count = 0
+    while h_size > 0:
+        u = _heap_pop_root(mut(scratch), h_size)
+        h_size = h_size - 1
+        d_u = scratch.dist[u]
+        if d_u > max_dist:
+            break
+        if count < cap:
+            out_nodes[count] = u
+            out_dists[count] = d_u
+        count = count + 1
+        h_size = _relax_bounded_neighbors(
+            g=g,
+            u=u,
+            max_dist=max_dist,
+            gen=gen,
+            scratch=mut(scratch),
+            h_size=h_size,
+        )
+    return count
+
+
+def _next_gen(seen, num_nodes, gen) -> int:
+    if gen < 2000000000:
+        return gen + 1
+    for i in range(num_nodes):
+        seen[i] = 0
+    return 1
+
+
+def batch_dijkstra_p2p(g, srcs, dsts, start_gen, scratch, out_dists) -> int:
+    q = len(srcs)
+    if len(dsts) != q or len(out_dists) != q:
+        return -1
+    empty_path = [0] * 0
+    gen = start_gen
+    for i in range(q):
+        gen = _next_gen(mut(scratch.seen), g.num_nodes, gen)
+        res = dijkstra_p2p(
+            g=g,
+            src=srcs[i],
+            dst=dsts[i],
+            gen=gen,
+            scratch=mut(scratch),
+            out_path=mut(empty_path),
+        )
+        if res.distance == -2.0:
+            return -2
+        out_dists[i] = res.distance
+    return gen
+
+
+def batch_astar_p2p(g, coords, srcs, dsts, start_gen, scratch, out_dists) -> int:
+    q = len(srcs)
+    if len(dsts) != q or len(out_dists) != q:
+        return -1
+    empty_path = [0] * 0
+    gen = start_gen
+    for i in range(q):
+        gen = _next_gen(mut(scratch.seen), g.num_nodes, gen)
+        res = astar_p2p(
+            g=g,
+            coords=coords,
+            src=srcs[i],
+            dst=dsts[i],
+            gen=gen,
+            scratch=mut(scratch),
+            out_path=mut(empty_path),
+        )
+        if res.distance == -2.0:
+            return -2
+        out_dists[i] = res.distance
+    return gen

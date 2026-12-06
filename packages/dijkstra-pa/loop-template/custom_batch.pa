@@ -1,0 +1,102 @@
+# Tier-3 Custom Batch Loop Template for dijkstra-pa
+# Pre-wired zero-copy CSRGraphView + SearchScratch with O(1) generation reset.
+# Edit the marked USER LOOP BODY to add custom budget caps, dynamic rerouting,
+# SLA filtering, or custom scoring without leaving compiled native code.
+from dijkstra import (
+    CSRGraphView,
+    CoordsView,
+    SearchScratch,
+    astar_p2p,
+    dijkstra_p2p,
+    validate_coords,
+    validate_csr,
+)
+
+
+def _run_custom_batch(g, coords, srcs, dsts, max_budget, use_astar, out_dists) -> int:
+    n = g.num_nodes
+    q = len(srcs)
+    dist = [0.0] * n
+    parent = [-1] * n
+    seen = [0] * n
+    heap_node = [0] * n
+    heap_prio = [0.0] * n
+    heap_pos = [-1] * n
+    empty_path = [0] * 0
+    scratch = SearchScratch(
+        dist=dist,
+        parent=parent,
+        seen=seen,
+        heap_node=heap_node,
+        heap_prio=heap_prio,
+        heap_pos=heap_pos,
+    )
+    within_budget = 0
+    for i in range(q):
+        gen = i + 1
+        # === BEGIN USER LOOP BODY (edit routing / SLA filter / scoring logic freely) ===
+        if use_astar != 0:
+            res = astar_p2p(
+                g=g,
+                coords=coords,
+                src=srcs[i],
+                dst=dsts[i],
+                gen=gen,
+                scratch=mut(scratch),
+                out_path=mut(empty_path),
+            )
+        else:
+            res = dijkstra_p2p(
+                g=g,
+                src=srcs[i],
+                dst=dsts[i],
+                gen=gen,
+                scratch=mut(scratch),
+                out_path=mut(empty_path),
+            )
+        if res.distance == -2.0:
+            return -2
+        if res.distance >= 0.0 and (max_budget <= 0.0 or res.distance <= max_budget):
+            out_dists[i] = res.distance
+            within_budget = within_budget + 1
+        else:
+            out_dists[i] = -1.0
+        # === END USER LOOP BODY ===
+    return within_budget
+
+
+@export
+def batch_route_with_budget(
+    indptr: span[int],
+    indices: span[int],
+    weights: span[float],
+    num_nodes: int,
+    xs: span[float],
+    ys: span[float],
+    metric: int,
+    scale: float,
+    srcs: span[int],
+    dsts: span[int],
+    max_budget: float,
+    use_astar: int,
+    out_dists: span[float],
+) -> int:
+    g = CSRGraphView(indptr=indptr, indices=indices, weights=weights, num_nodes=num_nodes)
+    coords = CoordsView(xs=xs, ys=ys, metric=metric, scale=scale)
+    if validate_csr(g) != 0:
+        return -1
+    if use_astar != 0 and validate_coords(coords, num_nodes) != 0:
+        return -1
+    if len(srcs) != len(dsts) or len(srcs) != len(out_dists):
+        return -1
+    if not isfinite(max_budget):
+        return -1
+    return _run_custom_batch(
+        g=g,
+        coords=coords,
+        srcs=srcs,
+        dsts=dsts,
+        max_budget=max_budget,
+        use_astar=use_astar,
+        out_dists=mut(out_dists),
+    )

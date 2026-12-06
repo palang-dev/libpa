@@ -38,6 +38,7 @@
 | [**`bloom-pa`**](./packages/bloom-pa/README.md) | `pip install bloom-pa` | `import bloom_pa` | **Ready (`0.1.0`)** | Bloom Filter, HyperLogLog &amp; Count-Min Sketch over flat zero-copy buffers (`pa_lang.pep517`); **75.5&times;** batch, **81.6&times;** pure Pa (**2.2 MB** Peak RSS) |
 | [**`geohash-pa`**](./packages/geohash-pa/README.md) | `pip install geohash-pa` | `import geohash_pa` | **Ready (`0.1.0`)** | WGS84 Base32 Geohash encode/decode, 8-neighbors &amp; zero-copy batch ops (`pa_lang.pep517`); **17.0&times;** batch, **2.9 MB** standalone Peak RSS |
 | [**`hnsw-pa`**](./packages/hnsw-pa/README.md) | `pip install hnsw-pa` | `import hnsw_pa` | **Ready (`0.1.0`)** | Flat-array SIMD HNSW ANN vector index (L2/Cosine/IP, heuristic pruning, soft delete, SHA-256 binary save/load, `pa_lang.pep517`); **708.8&times;** single, **1,177.6&times;** batch, **1,239.8&times;** pure Pa (**2,316&times;** at 384-D, **100% Recall@10**, **5.9 MB** RSS, **62 KB** wheel) |
+| [**`dijkstra-pa`**](./packages/dijkstra-pa/README.md) | `pip install dijkstra-pa` | `import dijkstra_pa` | **Ready (`0.1.0`)** | CSR graph shortest-path engine (4-ary indexed heap, O(1) gen-reset, Dijkstra, Euclidean/Haversine A\*, multi-source Voronoi, isochrones, binary persistence, `pa_lang.pep517` + v0.1.6 view `@struct`); **18.7&times;** Dijkstra, **27.0&times;** single / **28.4&times;** pure Pa A\* (**4.0 MB** RSS, **55 KB** wheel) |
 
 ---
 
@@ -73,7 +74,8 @@ libpa/
 │   ├── fft-pa/                    # `pip install fft-pa` -> `import fft_pa`
 │   ├── bloom-pa/                  # `pip install bloom-pa` -> `import bloom_pa`
 │   ├── geohash-pa/                # `pip install geohash-pa` -> `import geohash_pa`
-│   └── hnsw-pa/                   # `pip install hnsw-pa` -> `import hnsw_pa` (flagship HNSW ANN index)
+│   ├── hnsw-pa/                   # `pip install hnsw-pa` -> `import hnsw_pa` (flagship HNSW ANN index)
+│   └── dijkstra-pa/               # `pip install dijkstra-pa` -> `import dijkstra_pa` (flagship CSR Dijkstra/A*)
 ├── tools/
 │   ├── build.py                   # Check, build, test, and wheel one or all packages
 │   └── scaffold.py                # One-command <name>-pa package scaffolder (setuptools or pa_lang.pep517)
@@ -90,7 +92,8 @@ libpa/
     ├── bench_fft.py
     ├── bench_bloom.py
     ├── bench_geohash.py
-    └── bench_hnsw.py
+    ├── bench_hnsw.py
+    └── bench_dijkstra.py
 ```
 
 ## Quickstart

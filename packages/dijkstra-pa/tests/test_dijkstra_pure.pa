@@ -1,0 +1,208 @@
+# Pure Pa standalone test binary for dijkstra.pa (zero Python runtime)
+from dijkstra import (
+    CSRGraphView,
+    CoordsView,
+    SearchScratch,
+    astar_p2p,
+    batch_astar_p2p,
+    batch_dijkstra_p2p,
+    build_csr,
+    dijkstra_multi_source,
+    dijkstra_p2p,
+    dijkstra_reachable_within,
+    dijkstra_sssp,
+    validate_coords,
+    validate_csr,
+)
+
+
+def _approx(a, b, tol) -> bool:
+    return abs(a - b) <= tol
+
+
+def _test_basic_and_multi() -> int:
+    # 6-node directed graph (node 5 isolated)
+    n = 6
+    src_e = [0, 0, 1, 1, 2, 3, 2]
+    dst_e = [1, 2, 2, 3, 3, 4, 4]
+    w_e = [2.0, 5.0, 1.0, 4.0, 1.0, 2.0, 10.0]
+    indptr = [0] * (n + 1)
+    indices = [0] * len(src_e)
+    weights = [0.0] * len(src_e)
+    m = build_csr(
+        num_nodes=n,
+        src_edges=src_e,
+        dst_edges=dst_e,
+        edge_weights=w_e,
+        undirected=0,
+        out_indptr=mut(indptr),
+        out_indices=mut(indices),
+        out_weights=mut(weights),
+    )
+    if m != 7:
+        return 1
+    g = CSRGraphView(indptr=indptr, indices=indices, weights=weights, num_nodes=n)
+    if validate_csr(g) != 0:
+        return 2
+
+    dist = [0.0] * n
+    parent = [-1] * n
+    seen = [0] * n
+    hnode = [0] * n
+    hprio = [0.0] * n
+    hpos = [-1] * n
+    scratch = SearchScratch(
+        dist=dist,
+        parent=parent,
+        seen=seen,
+        heap_node=hnode,
+        heap_prio=hprio,
+        heap_pos=hpos,
+    )
+    out_path = [0] * n
+
+    # 0 -> 1 (2) -> 2 (3) -> 3 (4) -> 4 (6)
+    res = dijkstra_p2p(g=g, src=0, dst=4, gen=1, scratch=mut(scratch), out_path=mut(out_path))
+    if not _approx(res.distance, 6.0, 1e-9) or res.path_len != 5:
+        return 3
+    if out_path[0] != 0 or out_path[1] != 1 or out_path[2] != 2 or out_path[3] != 3 or out_path[4] != 4:
+        return 4
+
+    # Unreachable node 5
+    res_u = dijkstra_p2p(g=g, src=0, dst=5, gen=2, scratch=mut(scratch), out_path=mut(out_path))
+    if res_u.distance != -1.0 or res_u.path_len != 0:
+        return 5
+
+    # SSSP from 0
+    exp = dijkstra_sssp(g=g, src=0, gen=3, scratch=mut(scratch))
+    if exp != 5 or not _approx(dist[4], 6.0, 1e-9) or dist[5] != -1.0:
+        return 6
+
+    # Multi-source from [0, 3]
+    sources = [0, 3]
+    nearest = [-1] * n
+    mexp = dijkstra_multi_source(
+        g=g,
+        sources=sources,
+        gen=4,
+        scratch=mut(scratch),
+        out_nearest_src=mut(nearest),
+    )
+    if mexp != 5 or not _approx(dist[4], 2.0, 1e-9) or nearest[4] != 3 or nearest[2] != 0:
+        return 7
+
+    # Reachable within 3.5 from 0 -> nodes 0 (0.0), 1 (2.0), 2 (3.0)
+    rnodes = [0] * n
+    rdists = [0.0] * n
+    rcount = dijkstra_reachable_within(
+        g=g,
+        src=0,
+        max_dist=3.5,
+        gen=5,
+        scratch=mut(scratch),
+        out_nodes=mut(rnodes),
+        out_dists=mut(rdists),
+    )
+    if rcount != 3 or rnodes[0] != 0 or rnodes[1] != 1 or rnodes[2] != 2:
+        return 8
+    return 0
+
+
+def _build_5x5_grid(out_indptr, out_indices, out_weights, xs, ys) -> int:
+    w = 5
+    src_e = [0] * 0
+    dst_e = [0] * 0
+    wt_e = [0.0] * 0
+    for r in range(w):
+        for c in range(w):
+            u = r * w + c
+            xs[u] = float(c)
+            ys[u] = float(r)
+            if c + 1 < w:
+                src_e.append(u)
+                dst_e.append(u + 1)
+                wt_e.append(1.0)
+            if r + 1 < w:
+                src_e.append(u)
+                dst_e.append(u + w)
+                wt_e.append(1.0)
+    return build_csr(
+        num_nodes=w * w,
+        src_edges=src_e,
+        dst_edges=dst_e,
+        edge_weights=wt_e,
+        undirected=1,
+        out_indptr=mut(out_indptr),
+        out_indices=mut(out_indices),
+        out_weights=mut(out_weights),
+    )
+
+
+def _test_astar_and_batch() -> int:
+    n = 25
+    total = 80
+    indptr = [0] * (n + 1)
+    indices = [0] * total
+    weights = [0.0] * total
+    xs = [0.0] * n
+    ys = [0.0] * n
+    if _build_5x5_grid(
+        out_indptr=mut(indptr),
+        out_indices=mut(indices),
+        out_weights=mut(weights),
+        xs=mut(xs),
+        ys=mut(ys),
+    ) != total:
+        return 11
+
+    g = CSRGraphView(indptr=indptr, indices=indices, weights=weights, num_nodes=n)
+    coords = CoordsView(xs=xs, ys=ys, metric=0, scale=1.0)
+    if validate_coords(coords, n) != 0:
+        return 12
+
+    dist = [0.0] * n
+    parent = [-1] * n
+    seen = [0] * n
+    hnode = [0] * n
+    hprio = [0.0] * n
+    hpos = [-1] * n
+    scratch = SearchScratch(
+        dist=dist,
+        parent=parent,
+        seen=seen,
+        heap_node=hnode,
+        heap_prio=hprio,
+        heap_pos=hpos,
+    )
+    out_path = [0] * n
+
+    rd = dijkstra_p2p(g=g, src=0, dst=24, gen=1, scratch=mut(scratch), out_path=mut(out_path))
+    ra = astar_p2p(g=g, coords=coords, src=0, dst=24, gen=2, scratch=mut(scratch), out_path=mut(out_path))
+    if not _approx(rd.distance, 8.0, 1e-9) or not _approx(ra.distance, 8.0, 1e-9) or ra.path_len != 9:
+        return 13
+
+    qs = [0, 4, 12]
+    qt = [24, 20, 12]
+    out_d = [0.0] * 3
+    out_a = [0.0] * 3
+    g1 = batch_dijkstra_p2p(g=g, srcs=qs, dsts=qt, start_gen=2, scratch=mut(scratch), out_dists=mut(out_d))
+    g2 = batch_astar_p2p(g=g, coords=coords, srcs=qs, dsts=qt, start_gen=g1, scratch=mut(scratch), out_dists=mut(out_a))
+    if g1 < 0 or g2 < 0 or not _approx(out_d[0], 8.0, 1e-9) or out_d[2] != 0.0:
+        return 15
+    for i in range(3):
+        if not _approx(out_d[i], out_a[i], 1e-9):
+            return 16
+    return 0
+
+
+def main() -> int:
+    c1 = _test_basic_and_multi()
+    if c1 != 0:
+        print(c1)
+        return c1
+    c2 = _test_astar_and_batch()
+    if c2 != 0:
+        print(c2)
+        return c2
+    print("OK")
+    return 0
