@@ -1,0 +1,296 @@
+# Pure Pa Okapi BM25 lexical scoring & top-K ranking over flat CSR token corpora.
+# Zero @export, zero Python runtime dependency — safe for static standalone builds.
+
+
+def _is_tok_byte(b) -> bool:
+    v = int(b)
+    if v >= 128:
+        return True
+    if 48 <= v <= 57:
+        return True
+    if 65 <= v <= 90:
+        return True
+    return 97 <= v <= 122
+
+
+def _lower_byte(b) -> uint:
+    v = int(b)
+    if 65 <= v <= 90:
+        return uint(v + 32)
+    return uint(v)
+
+
+def fnv1a_token_lower(buf, start, length) -> uint:
+    h = uint(14695981039346656037)
+    prime = uint(1099511628211)
+    for i in range(length):
+        h = (h ^ _lower_byte(buf[start + i])) * prime
+    return h
+
+
+# Extracts ASCII-lowercased alphanumeric/UTF-8 tokens as 64-bit FNV-1a hashes.
+# Writes up to len(out_hashes) entries and returns total token count found.
+def tokenize_hash_bytes(text, out_hashes) -> int:
+    n = len(text)
+    cap = len(out_hashes)
+    count = 0
+    i = 0
+    while i < n:
+        while i < n and not _is_tok_byte(text[i]):
+            i += 1
+        start = i
+        while i < n and _is_tok_byte(text[i]):
+            i += 1
+        if i > start:
+            if count < cap:
+                out_hashes[count] = fnv1a_token_lower(buf=text, start=start, length=i - start)
+            count += 1
+    return count
+
+
+# Standard non-negative Robertson-Sparck Jones / Lucene Okapi BM25 IDF.
+def bm25_idf(n_docs, df) -> float:
+    if n_docs <= 0 or df < 0 or df > n_docs:
+        return 0.0
+    num = float(n_docs - df) + 0.5
+    den = float(df) + 0.5
+    return log(1.0 + num / den)
+
+
+def _all_finite_f64(arr) -> bool:
+    for i in range(len(arr)):
+        if not isfinite(arr[i]):
+            return False
+    return True
+
+
+def _bm25_params_ok(q_terms, q_idfs, avgdl, k1, b) -> bool:
+    if len(q_terms) != len(q_idfs) or not isfinite(avgdl) or avgdl <= 0.0:
+        return False
+    if not isfinite(k1) or k1 < 0.0:
+        return False
+    if not isfinite(b) or b < 0.0 or b > 1.0:
+        return False
+    return _all_finite_f64(q_idfs)
+
+
+def _csr_offsets_ok(offsets, n_docs, n_tokens) -> bool:
+    if n_docs < 0 or len(offsets) != n_docs + 1:
+        return False
+    for d in range(n_docs):
+        s = offsets[d]
+        e = offsets[d + 1]
+        if s < 0 or e < s or e > n_tokens:
+            return False
+    return True
+
+
+def _score_doc_small_q(doc_tokens, q_terms, q_idfs, norm, k1_p1) -> float:
+    qlen = len(q_terms)
+    tfs = [0] * 64
+    for i in range(len(doc_tokens)):
+        tok = doc_tokens[i]
+        for j in range(qlen):
+            if tok == q_terms[j]:
+                tfs[j] += 1
+    score = 0.0
+    for j in range(qlen):
+        tf = tfs[j]
+        if tf > 0:
+            tf_f = float(tf)
+            score = score + q_idfs[j] * (tf_f * k1_p1) / (tf_f + norm)
+    return score
+
+
+def _score_doc_large_q(doc_tokens, q_terms, q_idfs, norm, k1_p1) -> float:
+    score = 0.0
+    for j in range(len(q_terms)):
+        target = q_terms[j]
+        tf = 0
+        for i in range(len(doc_tokens)):
+            if doc_tokens[i] == target:
+                tf += 1
+        if tf > 0:
+            tf_f = float(tf)
+            score = score + q_idfs[j] * (tf_f * k1_p1) / (tf_f + norm)
+    return score
+
+
+def bm25_score_doc(doc_tokens, q_terms, q_idfs, avgdl, k1, b) -> float:
+    dl = len(doc_tokens)
+    qlen = len(q_terms)
+    if dl == 0 or qlen == 0:
+        return 0.0
+    norm = k1 * (1.0 - b + b * float(dl) / avgdl)
+    k1_p1 = k1 + 1.0
+    if qlen <= 64:
+        return _score_doc_small_q(
+            doc_tokens=doc_tokens, q_terms=q_terms, q_idfs=q_idfs, norm=norm, k1_p1=k1_p1
+        )
+    return _score_doc_large_q(
+        doc_tokens=doc_tokens, q_terms=q_terms, q_idfs=q_idfs, norm=norm, k1_p1=k1_p1
+    )
+
+
+def _accum_tf_hash(h, q_terms, tfs) -> void:
+    for j in range(len(q_terms)):
+        if h == q_terms[j]:
+            tfs[j] += 1
+
+
+def _sum_bm25_tfs(tfs, q_idfs, qlen, norm, k1_p1) -> float:
+    score = 0.0
+    for j in range(qlen):
+        if tfs[j] > 0:
+            tf_f = float(tfs[j])
+            score = score + q_idfs[j] * (tf_f * k1_p1) / (tf_f + norm)
+    return score
+
+
+def _skip_non_tok(buf, pos, n) -> int:
+    i = pos
+    while i < n and not _is_tok_byte(buf[i]):
+        i += 1
+    return i
+
+
+def _scan_tok_end(buf, pos, n) -> int:
+    i = pos
+    while i < n and _is_tok_byte(buf[i]):
+        i += 1
+    return i
+
+
+# Zero-allocation BM25 score directly over a raw UTF-8 byte document span.
+def bm25_score_bytes_doc(doc_bytes, q_terms, q_idfs, avgdl, k1, b) -> float:
+    qlen = len(q_terms)
+    n = len(doc_bytes)
+    if n == 0 or qlen == 0 or qlen > 64:
+        return 0.0
+    tfs = [0] * 64
+    dl = 0
+    i = 0
+    while i < n:
+        start = _skip_non_tok(buf=doc_bytes, pos=i, n=n)
+        i = _scan_tok_end(buf=doc_bytes, pos=start, n=n)
+        if i > start:
+            dl += 1
+            h = fnv1a_token_lower(buf=doc_bytes, start=start, length=i - start)
+            _accum_tf_hash(h=h, q_terms=q_terms, tfs=mut(tfs))
+    if dl == 0:
+        return 0.0
+    norm = k1 * (1.0 - b + b * float(dl) / avgdl)
+    return _sum_bm25_tfs(tfs=tfs, q_idfs=q_idfs, qlen=qlen, norm=norm, k1_p1=k1 + 1.0)
+
+
+# Returns True if candidate A ranks worse than B (smaller score, or tie with larger doc index).
+def _worse_bm25(score_a, idx_a, score_b, idx_b) -> bool:
+    return score_a < score_b or (score_a == score_b and idx_a > idx_b)
+
+
+def _topk_sift_up(out_idx, out_scores, pos) -> void:
+    cur = pos
+    while cur > 0:
+        p = (cur - 1) // 2
+        if _worse_bm25(score_a=out_scores[cur], idx_a=out_idx[cur], score_b=out_scores[p], idx_b=out_idx[p]):
+            ts = out_scores[cur]
+            out_scores[cur] = out_scores[p]
+            out_scores[p] = ts
+            ti = out_idx[cur]
+            out_idx[cur] = out_idx[p]
+            out_idx[p] = ti
+            cur = p
+        else:
+            return
+
+
+def _topk_sift_down(out_idx, out_scores, size, start) -> void:
+    cur = start
+    while True:
+        left = 2 * cur + 1
+        if left >= size:
+            return
+        worst = cur
+        if _worse_bm25(score_a=out_scores[left], idx_a=out_idx[left], score_b=out_scores[worst], idx_b=out_idx[worst]):
+            worst = left
+        right = left + 1
+        if right < size and _worse_bm25(score_a=out_scores[right], idx_a=out_idx[right], score_b=out_scores[worst], idx_b=out_idx[worst]):
+            worst = right
+        if worst == cur:
+            return
+        ts = out_scores[cur]
+        out_scores[cur] = out_scores[worst]
+        out_scores[worst] = ts
+        ti = out_idx[cur]
+        out_idx[cur] = out_idx[worst]
+        out_idx[worst] = ti
+        cur = worst
+
+
+def topk_push(out_idx, out_scores, count, k, doc_idx, score) -> int:
+    if count < k:
+        out_idx[count] = doc_idx
+        out_scores[count] = score
+        _topk_sift_up(out_idx=mut(out_idx), out_scores=mut(out_scores), pos=count)
+        return count + 1
+    if _worse_bm25(score_a=out_scores[0], idx_a=out_idx[0], score_b=score, idx_b=doc_idx):
+        out_idx[0] = doc_idx
+        out_scores[0] = score
+        _topk_sift_down(out_idx=mut(out_idx), out_scores=mut(out_scores), size=k, start=0)
+    return count
+
+
+def topk_sort_desc(out_idx, out_scores, count) -> void:
+    end = count - 1
+    while end > 0:
+        ts = out_scores[0]
+        out_scores[0] = out_scores[end]
+        out_scores[end] = ts
+        ti = out_idx[0]
+        out_idx[0] = out_idx[end]
+        out_idx[end] = ti
+        _topk_sift_down(out_idx=mut(out_idx), out_scores=mut(out_scores), size=end, start=0)
+        end -= 1
+
+
+def bm25_score_batch(doc_tokens, doc_offsets, q_terms, q_idfs, avgdl, k1, b, out_scores) -> int:
+    n_docs = len(out_scores)
+    if not _bm25_params_ok(q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b):
+        return -1
+    if not _csr_offsets_ok(offsets=doc_offsets, n_docs=n_docs, n_tokens=len(doc_tokens)):
+        return -1
+    for d in range(n_docs):
+        s = doc_offsets[d]
+        e = doc_offsets[d + 1]
+        doc = span(doc_tokens, s, e - s)
+        out_scores[d] = bm25_score_doc(
+            doc_tokens=doc, q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b
+        )
+    return n_docs
+
+
+def bm25_topk_batch(doc_tokens, doc_offsets, q_terms, q_idfs, avgdl, k1, b, k, out_indices, out_scores) -> int:
+    if len(doc_offsets) < 1 or k <= 0 or len(out_indices) < k or len(out_scores) < k:
+        return -1
+    n_docs = len(doc_offsets) - 1
+    if not _bm25_params_ok(q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b):
+        return -1
+    if not _csr_offsets_ok(offsets=doc_offsets, n_docs=n_docs, n_tokens=len(doc_tokens)):
+        return -1
+    if n_docs == 0:
+        return 0
+    eff_k = min(k, n_docs)
+    count = 0
+    for d in range(n_docs):
+        s = doc_offsets[d]
+        e = doc_offsets[d + 1]
+        doc = span(doc_tokens, s, e - s)
+        sc = bm25_score_doc(
+            doc_tokens=doc, q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b
+        )
+        count = topk_push(
+            out_idx=mut(out_indices), out_scores=mut(out_scores),
+            count=count, k=eff_k, doc_idx=d, score=sc,
+        )
+    topk_sort_desc(out_idx=mut(out_indices), out_scores=mut(out_scores), count=count)
+    return count

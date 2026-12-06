@@ -1,0 +1,117 @@
+# Thin @export binding layer for bm25-pa.
+# Validates buffer lengths and CSR offset bounds before calling pure pa/ kernels.
+from bm25 import (
+    bm25_idf,
+    bm25_score_batch,
+    bm25_score_bytes_doc,
+    bm25_score_doc,
+    bm25_topk_batch,
+    tokenize_hash_bytes,
+)
+
+
+@export
+def bm25_idf_export(n_docs: int, df: int) -> float:
+    return bm25_idf(n_docs, df)
+
+
+@export
+def tokenize_hash_bytes_export(text: span[u8], out_hashes: span[uint]) -> int:
+    return tokenize_hash_bytes(text=text, out_hashes=mut(out_hashes))
+
+
+def _all_finite_idfs(q_idfs) -> bool:
+    for j in range(len(q_idfs)):
+        if not isfinite(q_idfs[j]):
+            return False
+    return True
+
+
+def _single_params_ok(q_terms, q_idfs, avgdl, k1, b) -> bool:
+    if len(q_terms) != len(q_idfs) or not isfinite(avgdl) or avgdl <= 0.0:
+        return False
+    if not isfinite(k1) or k1 < 0.0 or not isfinite(b) or b < 0.0 or b > 1.0:
+        return False
+    return _all_finite_idfs(q_idfs)
+
+
+@export
+def bm25_score_doc_export(
+    doc_tokens: span[uint],
+    q_terms: span[uint],
+    q_idfs: span[float],
+    avgdl: float,
+    k1: float,
+    b: float,
+) -> float:
+    if not _single_params_ok(q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b):
+        return -1.0
+    return bm25_score_doc(
+        doc_tokens=doc_tokens, q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b
+    )
+
+
+@export
+def bm25_score_bytes_doc_export(
+    doc_bytes: span[u8],
+    q_terms: span[uint],
+    q_idfs: span[float],
+    avgdl: float,
+    k1: float,
+    b: float,
+) -> float:
+    if not _single_params_ok(q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b):
+        return -1.0
+    return bm25_score_bytes_doc(
+        doc_bytes=doc_bytes, q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b
+    )
+
+
+@export
+def bm25_score_batch_export(
+    doc_tokens: span[uint],
+    doc_offsets: span[int],
+    q_terms: span[uint],
+    q_idfs: span[float],
+    avgdl: float,
+    k1: float,
+    b: float,
+    out_scores: span[float],
+) -> int:
+    return bm25_score_batch(
+        doc_tokens=doc_tokens,
+        doc_offsets=doc_offsets,
+        q_terms=q_terms,
+        q_idfs=q_idfs,
+        avgdl=avgdl,
+        k1=k1,
+        b=b,
+        out_scores=mut(out_scores),
+    )
+
+
+@export
+def bm25_topk_batch_export(
+    doc_tokens: span[uint],
+    doc_offsets: span[int],
+    q_terms: span[uint],
+    q_idfs: span[float],
+    avgdl: float,
+    k1: float,
+    b: float,
+    k: int,
+    out_indices: span[int],
+    out_scores: span[float],
+) -> int:
+    return bm25_topk_batch(
+        doc_tokens=doc_tokens,
+        doc_offsets=doc_offsets,
+        q_terms=q_terms,
+        q_idfs=q_idfs,
+        avgdl=avgdl,
+        k1=k1,
+        b=b,
+        k=k,
+        out_indices=mut(out_indices),
+        out_scores=mut(out_scores),
+    )

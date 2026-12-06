@@ -1,0 +1,46 @@
+# Pure Pa standalone test for bm25-pa (compiled without Python runtime).
+from bm25 import bm25_idf, bm25_score_batch, bm25_score_bytes_doc, bm25_topk_batch, tokenize_hash_bytes
+
+
+def main() -> int:
+    # 3 docs: [10, 20, 10], [30, 40], [10, 30, 50, 10, 10]
+    tokens = [uint(10), uint(20), uint(10), uint(30), uint(40), uint(10), uint(30), uint(50), uint(10), uint(10)]
+    offsets = [0, 3, 5, 10]
+    q_terms = [uint(10)]
+    q_idfs = [bm25_idf(3, 2)]
+    scores = [0.0] * 3
+    avgdl = 10.0 / 3.0
+
+    rc = bm25_score_batch(
+        doc_tokens=tokens, doc_offsets=offsets,
+        q_terms=q_terms, q_idfs=q_idfs,
+        avgdl=avgdl, k1=1.5, b=0.75, out_scores=mut(scores),
+    )
+    if rc != 3 or scores[1] != 0.0 or scores[0] <= 0.0 or scores[2] <= 0.0:
+        return 1
+
+    oi = [0] * 2
+    os = [0.0] * 2
+    cnt = bm25_topk_batch(
+        doc_tokens=tokens, doc_offsets=offsets,
+        q_terms=q_terms, q_idfs=q_idfs,
+        avgdl=avgdl, k1=1.5, b=0.75, k=2,
+        out_indices=mut(oi), out_scores=mut(os),
+    )
+    if cnt != 2 or os[0] < os[1]:
+        return 2
+
+    # Direct byte-span tokenization + scoring check
+    raw = [u8(72), u8(101), u8(108), u8(108), u8(111), u8(32), u8(119), u8(111), u8(114), u8(108), u8(100)]
+    qh = [uint(0)] * 4
+    n_tok = tokenize_hash_bytes(text=raw, out_hashes=mut(qh))
+    if n_tok != 2:
+        return 3
+    q1 = [qh[0]]
+    qi1 = [1.0]
+    sc = bm25_score_bytes_doc(doc_bytes=raw, q_terms=q1, q_idfs=qi1, avgdl=2.0, k1=1.5, b=0.75)
+    if sc <= 0.99 or sc >= 1.01:
+        return 4
+
+    print("pure pa bm25 tests ok")
+    return 0

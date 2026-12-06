@@ -1,0 +1,72 @@
+# Custom batch-loop template for bm25-pa.
+# Zero-copy In/Out buffers are already wired; edit ONLY the marked loop body below,
+# then compile with:
+#   pac build --shared --mode prod -I ../pa custom_batch.pa -o custom_batch.so
+from bm25 import bm25_score_doc, topk_push, topk_sort_desc
+
+
+def _valid_csr_and_boosts(doc_offsets, n_docs, n_tokens, boosts) -> bool:
+    if n_docs < 0 or len(doc_offsets) != n_docs + 1 or len(boosts) != n_docs:
+        return False
+    for d in range(n_docs):
+        s = doc_offsets[d]
+        e = doc_offsets[d + 1]
+        if s < 0 or e < s or e > n_tokens or not isfinite(boosts[d]):
+            return False
+    return True
+
+
+def _valid_query_params(q_terms, q_idfs, avgdl, k1, b, min_score) -> bool:
+    if len(q_terms) != len(q_idfs) or not isfinite(avgdl) or avgdl <= 0.0:
+        return False
+    if not isfinite(k1) or k1 < 0.0 or not isfinite(b) or b < 0.0 or b > 1.0:
+        return False
+    return isfinite(min_score)
+
+
+# Zero-copy boosted BM25 top-K ranker: scores every CSR document, applies per-doc
+# boost multiplier + min_score filter, and returns top-K sorted descending.
+@export
+def boosted_topk_batch(
+    doc_tokens: span[uint],
+    doc_offsets: span[int],
+    boosts: span[float],
+    q_terms: span[uint],
+    q_idfs: span[float],
+    avgdl: float,
+    k1: float,
+    b: float,
+    min_score: float,
+    k: int,
+    out_indices: span[int],
+    out_scores: span[float],
+) -> int:
+    if len(doc_offsets) < 1 or k <= 0 or len(out_indices) < k or len(out_scores) < k:
+        return -1
+    n_docs = len(doc_offsets) - 1
+    if not _valid_csr_and_boosts(doc_offsets=doc_offsets, n_docs=n_docs, n_tokens=len(doc_tokens), boosts=boosts):
+        return -1
+    if not _valid_query_params(q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b, min_score=min_score):
+        return -1
+
+    eff_k = min(k, n_docs)
+    count = 0
+
+    # === BEGIN USER LOOP BODY (edit boosting / filtering / ranking logic freely) ===
+    for d in range(n_docs):
+        s = doc_offsets[d]
+        e = doc_offsets[d + 1]
+        doc = span(doc_tokens, s, e - s)
+        raw = bm25_score_doc(
+            doc_tokens=doc, q_terms=q_terms, q_idfs=q_idfs, avgdl=avgdl, k1=k1, b=b
+        )
+        boosted = raw * boosts[d]
+        if boosted >= min_score:
+            count = topk_push(
+                out_idx=mut(out_indices), out_scores=mut(out_scores),
+                count=count, k=eff_k, doc_idx=d, score=boosted,
+            )
+    # === END USER LOOP BODY ===
+
+    topk_sort_desc(out_idx=mut(out_indices), out_scores=mut(out_scores), count=count)
+    return count
