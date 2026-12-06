@@ -1,0 +1,573 @@
+# Pure Pa flat-array 2D/3D spatial KD-Tree primitives.
+# Zero @export, zero Python runtime dependency, zero pointer chasing.
+# Uses implicit balanced median layout over parallel contiguous spans.
+
+@struct
+class NearestHit:
+    index: int
+    dist2: float
+    valid: bool
+
+
+def _all_finite(arr) -> bool:
+    for i in range(len(arr)):
+        if not isfinite(arr[i]):
+            return False
+    return True
+
+
+def _swap_2d(xs, ys, idx, a, b) -> void:
+    tx = xs[a]
+    xs[a] = xs[b]
+    xs[b] = tx
+    ty = ys[a]
+    ys[a] = ys[b]
+    ys[b] = ty
+    ti = idx[a]
+    idx[a] = idx[b]
+    idx[b] = ti
+
+
+def _swap_3d(xs, ys, zs, idx, a, b) -> void:
+    tx = xs[a]
+    xs[a] = xs[b]
+    xs[b] = tx
+    ty = ys[a]
+    ys[a] = ys[b]
+    ys[b] = ty
+    tz = zs[a]
+    zs[a] = zs[b]
+    zs[b] = tz
+    ti = idx[a]
+    idx[a] = idx[b]
+    idx[b] = ti
+
+
+def _median3_val(a, b, c) -> float:
+    if a < b:
+        if b < c:
+            return b
+        return c if a < c else a
+    if a < c:
+        return a
+    return c if b < c else b
+
+
+def _coord_2d(xs, ys, axis, i) -> float:
+    return xs[i] if axis == 0 else ys[i]
+
+
+def _coord_3d(xs, ys, zs, axis, i) -> float:
+    if axis == 0:
+        return xs[i]
+    if axis == 1:
+        return ys[i]
+    return zs[i]
+
+
+def _delta_3d(dx, dy, dz, axis) -> float:
+    if axis == 0:
+        return dx
+    if axis == 1:
+        return dy
+    return dz
+
+
+def _nth_element_2d(xs, ys, idx, lo, hi, target, axis) -> void:
+    l = lo
+    r = hi - 1
+    while l < r:
+        m = l + (r - l) // 2
+        pv = _median3_val(
+            a=_coord_2d(xs=xs, ys=ys, axis=axis, i=l),
+            b=_coord_2d(xs=xs, ys=ys, axis=axis, i=m),
+            c=_coord_2d(xs=xs, ys=ys, axis=axis, i=r),
+        )
+        lt = l
+        i = l
+        gt = r
+        while i <= gt:
+            v = _coord_2d(xs=xs, ys=ys, axis=axis, i=i)
+            if v < pv:
+                _swap_2d(xs=mut(xs), ys=mut(ys), idx=mut(idx), a=lt, b=i)
+                lt += 1
+                i += 1
+            elif v > pv:
+                _swap_2d(xs=mut(xs), ys=mut(ys), idx=mut(idx), a=i, b=gt)
+                gt -= 1
+            else:
+                i += 1
+        if target < lt:
+            r = lt - 1
+        elif target > gt:
+            l = gt + 1
+        else:
+            return
+
+
+def _nth_element_3d(xs, ys, zs, idx, lo, hi, target, axis) -> void:
+    l = lo
+    r = hi - 1
+    while l < r:
+        m = l + (r - l) // 2
+        pv = _median3_val(
+            a=_coord_3d(xs=xs, ys=ys, zs=zs, axis=axis, i=l),
+            b=_coord_3d(xs=xs, ys=ys, zs=zs, axis=axis, i=m),
+            c=_coord_3d(xs=xs, ys=ys, zs=zs, axis=axis, i=r),
+        )
+        lt = l
+        i = l
+        gt = r
+        while i <= gt:
+            v = _coord_3d(xs=xs, ys=ys, zs=zs, axis=axis, i=i)
+            if v < pv:
+                _swap_3d(xs=mut(xs), ys=mut(ys), zs=mut(zs), idx=mut(idx), a=lt, b=i)
+                lt += 1
+                i += 1
+            elif v > pv:
+                _swap_3d(xs=mut(xs), ys=mut(ys), zs=mut(zs), idx=mut(idx), a=i, b=gt)
+                gt -= 1
+            else:
+                i += 1
+        if target < lt:
+            r = lt - 1
+        elif target > gt:
+            l = gt + 1
+        else:
+            return
+
+
+def _tree_2d_ok(xs, ys, idx) -> bool:
+    n = len(xs)
+    return n > 0 and len(ys) == n and len(idx) == n
+
+
+def _tree_3d_ok(xs, ys, zs, idx) -> bool:
+    n = len(xs)
+    return n > 0 and len(ys) == n and len(zs) == n and len(idx) == n
+
+
+def _finite_3d(x, y, z) -> bool:
+    return isfinite(x) and isfinite(y) and isfinite(z)
+
+
+def _push_range(st_lo, st_hi, st_dep, sp, lo, hi, dep) -> int:
+    st_lo[sp] = lo
+    st_hi[sp] = hi
+    st_dep[sp] = dep
+    return sp + 1
+
+
+def _push_kd_children(st_lo, st_hi, st_dep, st_lb, sp, lo, mid, hi, dep, diff, bound) -> int:
+    near_lo = lo
+    near_hi = mid
+    far_lo = mid + 1
+    far_hi = hi
+    if diff >= 0.0:
+        near_lo = mid + 1
+        near_hi = hi
+        far_lo = lo
+        far_hi = mid
+    plane_d2 = diff * diff
+    cur = sp
+    if far_lo < far_hi and plane_d2 <= bound:
+        st_lo[cur] = far_lo
+        st_hi[cur] = far_hi
+        st_dep[cur] = dep + 1
+        st_lb[cur] = plane_d2
+        cur += 1
+    if near_lo < near_hi:
+        st_lo[cur] = near_lo
+        st_hi[cur] = near_hi
+        st_dep[cur] = dep + 1
+        st_lb[cur] = 0.0
+        cur += 1
+    return cur
+
+
+def _push_radius_children(st_lo, st_hi, st_dep, sp, lo, mid, hi, dep, diff, radius2) -> int:
+    cur = sp
+    if (diff >= 0.0 or diff * diff <= radius2) and mid + 1 < hi:
+        cur = _push_range(st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), sp=cur, lo=mid + 1, hi=hi, dep=dep + 1)
+    if (diff <= 0.0 or diff * diff <= radius2) and lo < mid:
+        cur = _push_range(st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), sp=cur, lo=lo, hi=mid, dep=dep + 1)
+    return cur
+
+
+def build_kdtree_2d(xs, ys, idx) -> int:
+    n = len(xs)
+    if len(ys) != n or len(idx) != n:
+        return -1
+    if not _all_finite(xs) or not _all_finite(ys):
+        return -1
+    for i in range(n):
+        idx[i] = i
+    if n <= 1:
+        return n
+    st_lo = [0] * 64
+    st_hi = [0] * 64
+    st_dep = [0] * 64
+    sp = _push_range(st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), sp=0, lo=0, hi=n, dep=0)
+    while sp > 0:
+        sp -= 1
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dep = st_dep[sp]
+        mid = lo + (hi - lo) // 2
+        _nth_element_2d(xs=mut(xs), ys=mut(ys), idx=mut(idx), lo=lo, hi=hi, target=mid, axis=dep & 1)
+        if hi - (mid + 1) > 1:
+            sp = _push_range(st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), sp=sp, lo=mid + 1, hi=hi, dep=dep + 1)
+        if mid - lo > 1:
+            sp = _push_range(st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), sp=sp, lo=lo, hi=mid, dep=dep + 1)
+    return n
+
+
+def _build_3d_ok(xs, ys, zs, idx) -> bool:
+    n = len(xs)
+    if len(ys) != n or len(zs) != n or len(idx) != n:
+        return False
+    return _all_finite(xs) and _all_finite(ys) and _all_finite(zs)
+
+
+def build_kdtree_3d(xs, ys, zs, idx) -> int:
+    if not _build_3d_ok(xs=xs, ys=ys, zs=zs, idx=idx):
+        return -1
+    n = len(xs)
+    for i in range(n):
+        idx[i] = i
+    if n <= 1:
+        return n
+    st_lo = [0] * 64
+    st_hi = [0] * 64
+    st_dep = [0] * 64
+    sp = _push_range(st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), sp=0, lo=0, hi=n, dep=0)
+    while sp > 0:
+        sp -= 1
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dep = st_dep[sp]
+        mid = lo + (hi - lo) // 2
+        _nth_element_3d(xs=mut(xs), ys=mut(ys), zs=mut(zs), idx=mut(idx), lo=lo, hi=hi, target=mid, axis=dep % 3)
+        if hi - (mid + 1) > 1:
+            sp = _push_range(st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), sp=sp, lo=mid + 1, hi=hi, dep=dep + 1)
+        if mid - lo > 1:
+            sp = _push_range(st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), sp=sp, lo=lo, hi=mid, dep=dep + 1)
+    return n
+
+
+def _better_nearest(d2, node_idx, best_d2, best_idx) -> bool:
+    if d2 < best_d2:
+        return True
+    return d2 == best_d2 and (best_idx < 0 or node_idx < best_idx)
+
+
+def nearest_2d(xs, ys, idx, qx, qy) -> NearestHit:
+    if not _tree_2d_ok(xs=xs, ys=ys, idx=idx) or not isfinite(qx) or not isfinite(qy):
+        return NearestHit(index=-1, dist2=0.0, valid=False)
+    st_lo = [0] * 64
+    st_hi = [0] * 64
+    st_dep = [0] * 64
+    st_lb = [0.0] * 64
+    st_hi[0] = len(xs)
+    sp = 1
+    best_idx = -1
+    best_d2 = 1e308
+
+    while sp > 0:
+        sp -= 1
+        if st_lb[sp] > best_d2:
+            continue
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dep = st_dep[sp]
+        mid = lo + (hi - lo) // 2
+        dx = qx - xs[mid]
+        dy = qy - ys[mid]
+        d2 = dx * dx + dy * dy
+        if _better_nearest(d2=d2, node_idx=idx[mid], best_d2=best_d2, best_idx=best_idx):
+            best_d2 = d2
+            best_idx = idx[mid]
+        diff = dx if (dep & 1) == 0 else dy
+        sp = _push_kd_children(
+            st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), st_lb=mut(st_lb),
+            sp=sp, lo=lo, mid=mid, hi=hi, dep=dep, diff=diff, bound=best_d2,
+        )
+    return NearestHit(index=best_idx, dist2=best_d2, valid=True)
+
+
+def nearest_3d(xs, ys, zs, idx, qx, qy, qz) -> NearestHit:
+    if not _tree_3d_ok(xs=xs, ys=ys, zs=zs, idx=idx) or not _finite_3d(x=qx, y=qy, z=qz):
+        return NearestHit(index=-1, dist2=0.0, valid=False)
+    st_lo = [0] * 64
+    st_hi = [0] * 64
+    st_dep = [0] * 64
+    st_lb = [0.0] * 64
+    st_hi[0] = len(xs)
+    sp = 1
+    best_idx = -1
+    best_d2 = 1e308
+
+    while sp > 0:
+        sp -= 1
+        if st_lb[sp] > best_d2:
+            continue
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dep = st_dep[sp]
+        mid = lo + (hi - lo) // 2
+        dx = qx - xs[mid]
+        dy = qy - ys[mid]
+        dz = qz - zs[mid]
+        d2 = dx * dx + dy * dy + dz * dz
+        if _better_nearest(d2=d2, node_idx=idx[mid], best_d2=best_d2, best_idx=best_idx):
+            best_d2 = d2
+            best_idx = idx[mid]
+        diff = _delta_3d(dx=dx, dy=dy, dz=dz, axis=dep % 3)
+        sp = _push_kd_children(
+            st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), st_lb=mut(st_lb),
+            sp=sp, lo=lo, mid=mid, hi=hi, dep=dep, diff=diff, bound=best_d2,
+        )
+    return NearestHit(index=best_idx, dist2=best_d2, valid=True)
+
+
+def _worse_hit(d2_a, idx_a, d2_b, idx_b) -> bool:
+    return d2_a > d2_b or (d2_a == d2_b and idx_a > idx_b)
+
+
+def _heap_sift_up(out_idx, out_d2, pos) -> void:
+    cur = pos
+    while cur > 0:
+        p = (cur - 1) // 2
+        if _worse_hit(d2_a=out_d2[cur], idx_a=out_idx[cur], d2_b=out_d2[p], idx_b=out_idx[p]):
+            td = out_d2[cur]
+            out_d2[cur] = out_d2[p]
+            out_d2[p] = td
+            ti = out_idx[cur]
+            out_idx[cur] = out_idx[p]
+            out_idx[p] = ti
+            cur = p
+        else:
+            return
+
+
+def _heap_sift_down(out_idx, out_d2, size, start) -> void:
+    cur = start
+    while True:
+        left = 2 * cur + 1
+        if left >= size:
+            return
+        best = cur
+        if _worse_hit(d2_a=out_d2[left], idx_a=out_idx[left], d2_b=out_d2[best], idx_b=out_idx[best]):
+            best = left
+        right = left + 1
+        if right < size and _worse_hit(d2_a=out_d2[right], idx_a=out_idx[right], d2_b=out_d2[best], idx_b=out_idx[best]):
+            best = right
+        if best == cur:
+            return
+        td = out_d2[cur]
+        out_d2[cur] = out_d2[best]
+        out_d2[best] = td
+        ti = out_idx[cur]
+        out_idx[cur] = out_idx[best]
+        out_idx[best] = ti
+        cur = best
+
+
+def _heap_push_knn(out_idx, out_d2, count, k, cand_idx, cand_d2) -> int:
+    if count < k:
+        out_idx[count] = cand_idx
+        out_d2[count] = cand_d2
+        _heap_sift_up(out_idx=mut(out_idx), out_d2=mut(out_d2), pos=count)
+        return count + 1
+    if _worse_hit(d2_a=out_d2[0], idx_a=out_idx[0], d2_b=cand_d2, idx_b=cand_idx):
+        out_idx[0] = cand_idx
+        out_d2[0] = cand_d2
+        _heap_sift_down(out_idx=mut(out_idx), out_d2=mut(out_d2), size=k, start=0)
+    return count
+
+
+def _heap_sort_asc(out_idx, out_d2, count) -> void:
+    end = count - 1
+    while end > 0:
+        td = out_d2[0]
+        out_d2[0] = out_d2[end]
+        out_d2[end] = td
+        ti = out_idx[0]
+        out_idx[0] = out_idx[end]
+        out_idx[end] = ti
+        _heap_sift_down(out_idx=mut(out_idx), out_d2=mut(out_d2), size=end, start=0)
+        end -= 1
+
+
+def _knn_out_ok(k, out_idx, out_d2) -> bool:
+    return k > 0 and len(out_idx) >= k and len(out_d2) >= k
+
+
+def knn_2d(xs, ys, idx, qx, qy, k, out_idx, out_d2) -> int:
+    if not _tree_2d_ok(xs=xs, ys=ys, idx=idx) or not _knn_out_ok(k=k, out_idx=out_idx, out_d2=out_d2):
+        return -1
+    if not isfinite(qx) or not isfinite(qy):
+        return -1
+    n = len(xs)
+    eff_k = min(k, n)
+    st_lo = [0] * 64
+    st_hi = [0] * 64
+    st_dep = [0] * 64
+    st_lb = [0.0] * 64
+    st_hi[0] = n
+    sp = 1
+    count = 0
+
+    while sp > 0:
+        sp -= 1
+        bound = out_d2[0] if count == eff_k else 1e308
+        if st_lb[sp] > bound:
+            continue
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dep = st_dep[sp]
+        mid = lo + (hi - lo) // 2
+        dx = qx - xs[mid]
+        dy = qy - ys[mid]
+        count = _heap_push_knn(
+            out_idx=mut(out_idx), out_d2=mut(out_d2),
+            count=count, k=eff_k, cand_idx=idx[mid], cand_d2=dx * dx + dy * dy,
+        )
+        bound = out_d2[0] if count == eff_k else 1e308
+        diff = dx if (dep & 1) == 0 else dy
+        sp = _push_kd_children(
+            st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), st_lb=mut(st_lb),
+            sp=sp, lo=lo, mid=mid, hi=hi, dep=dep, diff=diff, bound=bound,
+        )
+    _heap_sort_asc(out_idx=mut(out_idx), out_d2=mut(out_d2), count=count)
+    return count
+
+
+def knn_3d(xs, ys, zs, idx, qx, qy, qz, k, out_idx, out_d2) -> int:
+    if not _tree_3d_ok(xs=xs, ys=ys, zs=zs, idx=idx) or not _knn_out_ok(k=k, out_idx=out_idx, out_d2=out_d2):
+        return -1
+    if not _finite_3d(x=qx, y=qy, z=qz):
+        return -1
+    n = len(xs)
+    eff_k = min(k, n)
+    st_lo = [0] * 64
+    st_hi = [0] * 64
+    st_dep = [0] * 64
+    st_lb = [0.0] * 64
+    st_hi[0] = n
+    sp = 1
+    count = 0
+
+    while sp > 0:
+        sp -= 1
+        bound = out_d2[0] if count == eff_k else 1e308
+        if st_lb[sp] > bound:
+            continue
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dep = st_dep[sp]
+        mid = lo + (hi - lo) // 2
+        dx = qx - xs[mid]
+        dy = qy - ys[mid]
+        dz = qz - zs[mid]
+        count = _heap_push_knn(
+            out_idx=mut(out_idx), out_d2=mut(out_d2),
+            count=count, k=eff_k, cand_idx=idx[mid], cand_d2=dx * dx + dy * dy + dz * dz,
+        )
+        bound = out_d2[0] if count == eff_k else 1e308
+        diff = _delta_3d(dx=dx, dy=dy, dz=dz, axis=dep % 3)
+        sp = _push_kd_children(
+            st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep), st_lb=mut(st_lb),
+            sp=sp, lo=lo, mid=mid, hi=hi, dep=dep, diff=diff, bound=bound,
+        )
+    _heap_sort_asc(out_idx=mut(out_idx), out_d2=mut(out_d2), count=count)
+    return count
+
+
+def _radius_2d_ok(xs, ys, idx, out_idx, out_d2) -> bool:
+    n = len(xs)
+    return len(ys) == n and len(idx) == n and len(out_idx) == len(out_d2)
+
+
+def _radius_3d_ok(xs, ys, zs, idx, out_idx, out_d2) -> bool:
+    n = len(xs)
+    return len(ys) == n and len(zs) == n and len(idx) == n and len(out_idx) == len(out_d2)
+
+
+def radius_2d(xs, ys, idx, qx, qy, radius2, out_idx, out_d2) -> int:
+    if not _radius_2d_ok(xs=xs, ys=ys, idx=idx, out_idx=out_idx, out_d2=out_d2):
+        return -1
+    if not _finite_3d(x=qx, y=qy, z=radius2) or radius2 < 0.0:
+        return -1
+    n = len(xs)
+    if n == 0:
+        return 0
+
+    cap = len(out_idx)
+    st_lo = [0] * 64
+    st_hi = [0] * 64
+    st_dep = [0] * 64
+    st_hi[0] = n
+    sp = 1
+    total = 0
+
+    while sp > 0:
+        sp -= 1
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dep = st_dep[sp]
+        mid = lo + (hi - lo) // 2
+        dx = qx - xs[mid]
+        dy = qy - ys[mid]
+        d2 = dx * dx + dy * dy
+        if d2 <= radius2:
+            if total < cap:
+                out_idx[total] = idx[mid]
+                out_d2[total] = d2
+            total += 1
+        diff = dx if (dep & 1) == 0 else dy
+        sp = _push_radius_children(
+            st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep),
+            sp=sp, lo=lo, mid=mid, hi=hi, dep=dep, diff=diff, radius2=radius2,
+        )
+    return total
+
+
+def radius_3d(xs, ys, zs, idx, qx, qy, qz, radius2, out_idx, out_d2) -> int:
+    if not _radius_3d_ok(xs=xs, ys=ys, zs=zs, idx=idx, out_idx=out_idx, out_d2=out_d2):
+        return -1
+    if not _finite_3d(x=qx, y=qy, z=qz) or not isfinite(radius2) or radius2 < 0.0:
+        return -1
+    n = len(xs)
+    if n == 0:
+        return 0
+
+    cap = len(out_idx)
+    st_lo = [0] * 64
+    st_hi = [0] * 64
+    st_dep = [0] * 64
+    st_hi[0] = n
+    sp = 1
+    total = 0
+
+    while sp > 0:
+        sp -= 1
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dep = st_dep[sp]
+        mid = lo + (hi - lo) // 2
+        dx = qx - xs[mid]
+        dy = qy - ys[mid]
+        dz = qz - zs[mid]
+        d2 = dx * dx + dy * dy + dz * dz
+        if d2 <= radius2:
+            if total < cap:
+                out_idx[total] = idx[mid]
+                out_d2[total] = d2
+            total += 1
+        diff = _delta_3d(dx=dx, dy=dy, dz=dz, axis=dep % 3)
+        sp = _push_radius_children(
+            st_lo=mut(st_lo), st_hi=mut(st_hi), st_dep=mut(st_dep),
+            sp=sp, lo=lo, mid=mid, hi=hi, dep=dep, diff=diff, radius2=radius2,
+        )
+    return total

@@ -1,0 +1,46 @@
+# Pure Pa standalone test for kdtree-pa (compiled without Python runtime).
+from kdtree import build_kdtree_2d, build_kdtree_3d, knn_2d, nearest_2d, nearest_3d, radius_2d
+
+
+def _check_2d() -> int:
+    xs = [0.0, 10.0, 2.0, 5.0, 10.0]
+    ys = [0.0, 10.0, 3.0, 5.0, 0.0]
+    idx = [0] * 5
+    if build_kdtree_2d(xs=mut(xs), ys=mut(ys), idx=mut(idx)) != 5:
+        return 1
+    h = nearest_2d(xs=xs, ys=ys, idx=idx, qx=2.1, qy=2.9)
+    if not h.valid or h.index != 2:
+        return 2
+    oi = [0] * 3
+    od = [0.0] * 3
+    cnt = knn_2d(xs=xs, ys=ys, idx=idx, qx=2.1, qy=2.9, k=3, out_idx=mut(oi), out_d2=mut(od))
+    if cnt != 3 or oi[0] != 2 or oi[1] != 0 or oi[2] != 3:
+        return 3
+    total = radius_2d(xs=xs, ys=ys, idx=idx, qx=0.0, qy=0.0, radius2=15.0, out_idx=mut(oi), out_d2=mut(od))
+    if total != 2:
+        return 4
+    return 0
+
+
+def _check_3d() -> int:
+    xs = [0.0, 1.0, 5.0, 9.0]
+    ys = [0.0, 2.0, 5.0, 9.0]
+    zs = [0.0, 3.0, 5.0, 9.0]
+    idx = [0] * 4
+    if build_kdtree_3d(xs=mut(xs), ys=mut(ys), zs=mut(zs), idx=mut(idx)) != 4:
+        return 10
+    h = nearest_3d(xs=xs, ys=ys, zs=zs, idx=idx, qx=1.1, qy=1.9, qz=3.1)
+    if not h.valid or h.index != 1:
+        return 11
+    return 0
+
+
+def main() -> int:
+    rc = _check_2d()
+    if rc != 0:
+        return rc
+    rc = _check_3d()
+    if rc != 0:
+        return rc
+    print("pure pa kdtree tests ok")
+    return 0

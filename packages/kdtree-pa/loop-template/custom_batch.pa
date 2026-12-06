@@ -1,0 +1,44 @@
+# Custom batch-loop template for kdtree-pa.
+# Zero-copy In/Out buffers are already wired; edit ONLY the marked loop body below,
+# then compile with:
+#   pac build --shared --mode prod -I ../pa custom_batch.pa -o custom_batch.so
+from kdtree import nearest_2d
+
+
+# Zero-copy batch spatial matcher: finds all queries (qx, qy) whose nearest tree
+# neighbor lies within max_dist, writing (query_idx, neighbor_idx, dist) into output buffers.
+# Returns number of matches written, or -1 on invalid buffer lengths / inputs.
+@export
+def match_within_radius_2d(
+    tx: span[float],
+    ty: span[float],
+    tidx: span[int],
+    qx: span[float],
+    qy: span[float],
+    max_dist: float,
+    out_qidx: span[int],
+    out_nidx: span[int],
+    out_dist: span[float],
+) -> int:
+    m = len(qx)
+    if len(qy) != m or len(out_qidx) != m or len(out_nidx) != m or len(out_dist) != m:
+        return -1
+    if not isfinite(max_dist) or max_dist < 0.0:
+        return -1
+
+    max_d2 = max_dist * max_dist
+    hits = 0
+
+    # === BEGIN USER LOOP BODY (edit spatial matching / threshold logic freely) ===
+    for i in range(m):
+        hit = nearest_2d(xs=tx, ys=ty, idx=tidx, qx=qx[i], qy=qy[i])
+        if not hit.valid:
+            return -1
+        if hit.dist2 <= max_d2:
+            out_qidx[hits] = i
+            out_nidx[hits] = hit.index
+            out_dist[hits] = sqrt(hit.dist2)
+            hits += 1
+    # === END USER LOOP BODY ===
+
+    return hits

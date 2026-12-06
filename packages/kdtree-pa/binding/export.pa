@@ -1,0 +1,183 @@
+# Thin @export binding layer for kdtree-pa.
+# Validates buffer shapes and delegates to pure pa/ flat-array KD-Tree kernels.
+from kdtree import (
+    build_kdtree_2d,
+    build_kdtree_3d,
+    knn_2d,
+    knn_3d,
+    nearest_2d,
+    nearest_3d,
+    radius_2d,
+    radius_3d,
+)
+
+
+@export
+def build_2d_export(xs: span[float], ys: span[float], idx: span[int]) -> int:
+    return build_kdtree_2d(xs=mut(xs), ys=mut(ys), idx=mut(idx))
+
+
+@export
+def build_3d_export(xs: span[float], ys: span[float], zs: span[float], idx: span[int]) -> int:
+    return build_kdtree_3d(xs=mut(xs), ys=mut(ys), zs=mut(zs), idx=mut(idx))
+
+
+# Writes squared distance into out_d2[0]; returns original point index or -1 on error.
+@export
+def nearest_2d_export(
+    xs: span[float],
+    ys: span[float],
+    idx: span[int],
+    qx: float,
+    qy: float,
+    out_d2: span[float],
+) -> int:
+    if len(out_d2) < 1:
+        return -1
+    hit = nearest_2d(xs=xs, ys=ys, idx=idx, qx=qx, qy=qy)
+    if not hit.valid:
+        return -1
+    out_d2[0] = hit.dist2
+    return hit.index
+
+
+@export
+def nearest_3d_export(
+    xs: span[float],
+    ys: span[float],
+    zs: span[float],
+    idx: span[int],
+    qx: float,
+    qy: float,
+    qz: float,
+    out_d2: span[float],
+) -> int:
+    if len(out_d2) < 1:
+        return -1
+    hit = nearest_3d(xs=xs, ys=ys, zs=zs, idx=idx, qx=qx, qy=qy, qz=qz)
+    if not hit.valid:
+        return -1
+    out_d2[0] = hit.dist2
+    return hit.index
+
+
+@export
+def nearest_2d_batch_export(
+    xs: span[float],
+    ys: span[float],
+    idx: span[int],
+    qx: span[float],
+    qy: span[float],
+    out_idx: span[int],
+    out_dist: span[float],
+) -> int:
+    m = len(qx)
+    if len(qy) != m or len(out_idx) != m or len(out_dist) != m:
+        return -1
+    for i in range(m):
+        hit = nearest_2d(xs=xs, ys=ys, idx=idx, qx=qx[i], qy=qy[i])
+        if not hit.valid:
+            return -1
+        out_idx[i] = hit.index
+        out_dist[i] = sqrt(hit.dist2)
+    return m
+
+
+@export
+def nearest_3d_batch_export(
+    xs: span[float],
+    ys: span[float],
+    zs: span[float],
+    idx: span[int],
+    qx: span[float],
+    qy: span[float],
+    qz: span[float],
+    out_idx: span[int],
+    out_dist: span[float],
+) -> int:
+    m = len(qx)
+    if len(qy) != m or len(qz) != m or len(out_idx) != m or len(out_dist) != m:
+        return -1
+    for i in range(m):
+        hit = nearest_3d(xs=xs, ys=ys, zs=zs, idx=idx, qx=qx[i], qy=qy[i], qz=qz[i])
+        if not hit.valid:
+            return -1
+        out_idx[i] = hit.index
+        out_dist[i] = sqrt(hit.dist2)
+    return m
+
+
+@export
+def knn_2d_export(
+    xs: span[float],
+    ys: span[float],
+    idx: span[int],
+    qx: float,
+    qy: float,
+    k: int,
+    out_idx: span[int],
+    out_d2: span[float],
+) -> int:
+    return knn_2d(
+        xs=xs, ys=ys, idx=idx,
+        qx=qx, qy=qy, k=k,
+        out_idx=mut(out_idx), out_d2=mut(out_d2),
+    )
+
+
+@export
+def knn_3d_export(
+    xs: span[float],
+    ys: span[float],
+    zs: span[float],
+    idx: span[int],
+    qx: float,
+    qy: float,
+    qz: float,
+    k: int,
+    out_idx: span[int],
+    out_d2: span[float],
+) -> int:
+    return knn_3d(
+        xs=xs, ys=ys, zs=zs, idx=idx,
+        qx=qx, qy=qy, qz=qz, k=k,
+        out_idx=mut(out_idx), out_d2=mut(out_d2),
+    )
+
+
+@export
+def radius_2d_export(
+    xs: span[float],
+    ys: span[float],
+    idx: span[int],
+    qx: float,
+    qy: float,
+    radius2: float,
+    out_idx: span[int],
+    out_d2: span[float],
+) -> int:
+    return radius_2d(
+        xs=xs, ys=ys, idx=idx,
+        qx=qx, qy=qy, radius2=radius2,
+        out_idx=mut(out_idx), out_d2=mut(out_d2),
+    )
+
+
+@export
+def radius_3d_export(
+    xs: span[float],
+    ys: span[float],
+    zs: span[float],
+    idx: span[int],
+    qx: float,
+    qy: float,
+    qz: float,
+    radius2: float,
+    out_idx: span[int],
+    out_d2: span[float],
+) -> int:
+    return radius_3d(
+        xs=xs, ys=ys, zs=zs, idx=idx,
+        qx=qx, qy=qy, qz=qz, radius2=radius2,
+        out_idx=mut(out_idx), out_d2=mut(out_d2),
+    )
