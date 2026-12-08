@@ -40,6 +40,12 @@
 | [**`hnsw-pa`**](./packages/hnsw-pa/README.md) | `pip install hnsw-pa` | `import hnsw_pa` | **Ready (`0.1.0`)** | Flat-array SIMD HNSW ANN vector index (L2/Cosine/IP, heuristic pruning, soft delete, SHA-256 binary save/load, `pa_lang.pep517`); **708.8&times;** single, **1,177.6&times;** batch, **1,239.8&times;** pure Pa (**2,316&times;** at 384-D, **100% Recall@10**, **5.9 MB** RSS, **62 KB** wheel) |
 | [**`dijkstra-pa`**](./packages/dijkstra-pa/README.md) | `pip install dijkstra-pa` | `import dijkstra_pa` | **Ready (`0.1.0`)** | CSR graph shortest-path engine (4-ary indexed heap, O(1) gen-reset, Dijkstra, Euclidean/Haversine A\*, multi-source Voronoi, isochrones, binary persistence, `pa_lang.pep517` + v0.1.6 view `@struct`); **18.7&times;** Dijkstra, **27.0&times;** single / **28.4&times;** pure Pa A\* (**4.0 MB** RSS, **55 KB** wheel) |
 
+### Zero-Libc Standalone Tools & Daemons (`--backend fast`)
+
+| Tool | Build | Binaries | Status | Highlights |
+| --- | --- | --- | --- | --- |
+| [**`pa-rag`**](./packages/pa-rag/README.md) | `./packages/pa-rag/build.sh --install` | `pa-ragd` (**42 KB**), `pa-search` (**58 KB**) | **Ready** | Pure-Pa zero-libc multi-workgroup resident RAG daemon (`fs_mmap_ro` + UTF-8 Bi-gram BM25 + live synonyms across code, logs, docs & chat) + global CLI `pa-search` with `--agent` low-token mode & offline `fs_mmap_ro` fallback; **0.50 ms** cold startup (**3.7&times;** faster than `rg`), **1.96–6.13 ms** end-to-end search |
+
 ---
 
 ## Design Principles
@@ -75,7 +81,8 @@ libpa/
 │   ├── bloom-pa/                  # `pip install bloom-pa` -> `import bloom_pa`
 │   ├── geohash-pa/                # `pip install geohash-pa` -> `import geohash_pa`
 │   ├── hnsw-pa/                   # `pip install hnsw-pa` -> `import hnsw_pa` (flagship HNSW ANN index)
-│   └── dijkstra-pa/               # `pip install dijkstra-pa` -> `import dijkstra_pa` (flagship CSR Dijkstra/A*)
+│   ├── dijkstra-pa/               # `pip install dijkstra-pa` -> `import dijkstra_pa` (flagship CSR Dijkstra/A*)
+│   └── pa-rag/                    # Zero-libc standalone `pa-ragd` (42 KB) + `pa-search` (58 KB) + Agent Skill
 ├── tools/
 │   ├── build.py                   # Check, build, test, and wheel one or all packages
 │   └── scaffold.py                # One-command <name>-pa package scaffolder (setuptools or pa_lang.pep517)

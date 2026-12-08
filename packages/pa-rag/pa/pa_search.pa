@@ -1,0 +1,1194 @@
+"""pa-search: Zero-libc pure-Pa intelligent CLI search tool powered by pa-ragd & fs_mmap_ro.
+
+Features:
+- Connects directly to resident `pa-ragd` over loopback TCP (`net_connect_v4`) for sub-ms
+  semantic/BM25 retrieval across workgroup chat history, docs, and knowledge uploads.
+- Automatically falls back to zero-copy `fs_mmap_ro` local directory scan (via `git ls-files`
+  or `find`) with exact line ranges (`L<start>-L<end>`) for `--scope code` or when `pa-ragd`
+  is offline / cwd is unregistered.
+- Four output modes:
+    default  : ANSI-highlighted terminal summary with score, source, title & matched snippet
+    --raw    : full raw slices for Unix piping
+    --json   : structured RFC 8259 JSON
+    --agent  : ultra-compact, deduplicated, token-budgeted output for AI coding agents
+"""
+
+from libpa.bytes import as_bytes, from_utf8
+from libpa.cli import cli_arg, cli_argc
+from libpa.env import env_get, env_has
+from libpa.io import fs_exists, fs_file_size, fs_mmap_ro, fs_munmap_ro, fs_read_text
+from libpa.json import (
+    JSON_ARRAY,
+    json_at,
+    json_get,
+    json_i64,
+    json_len,
+    json_ok,
+    json_parse,
+    json_root,
+    json_str,
+    json_type,
+    json_unescape,
+)
+from libpa.map import map_str_int
+from libpa.net import net_close, net_connect_v4, net_read, net_write
+from libpa.process import proc_arg, proc_cmd, proc_cwd, proc_max_output, proc_ok, proc_run, proc_stdout, proc_timeout_ms
+from libpa.string import (
+    sb_new,
+    sb_push,
+    sb_push_byte,
+    sb_push_int,
+    sb_to_str,
+    sb_view,
+    str_contains,
+    str_ends_with,
+    str_find,
+    str_find_from,
+    str_starts_with,
+    str_trim,
+    str_try_parse_i64,
+)
+from libpa.time import now_ns
+
+
+@struct
+class SearchConfig:
+    query: String
+    scope: String
+    cwd: String
+    dir_explicit: bool
+    wg_override: String
+    top_k: int
+    max_chars: int
+    force_local: bool
+    mode_json: bool
+    mode_raw: bool
+    mode_agent: bool
+    no_color: bool
+    show_help: bool
+
+
+@struct
+class DaemonMatch:
+    found: bool
+    port: int
+    wg_id: String
+    wg_name: String
+
+
+@struct
+class HitPool:
+    count: int
+    top_k: int
+    buf: StrBuf
+    top_sc: Vec[int]
+    top_eid: Vec[int]
+    kind_s: Vec[int]
+    kind_e: Vec[int]
+    src_s: Vec[int]
+    src_e: Vec[int]
+    title_s: Vec[int]
+    title_e: Vec[int]
+    lines_s: Vec[int]
+    lines_e: Vec[int]
+    upd_s: Vec[int]
+    upd_e: Vec[int]
+    body_s: Vec[int]
+    body_e: Vec[int]
+
+
+def _utf8_step(s, pos) -> int:
+    b = int(s[pos])
+    if b < 128:
+        return 1
+    if b >= 240:
+        return 4
+    if b >= 224:
+        return 3
+    if b >= 192:
+        return 2
+    return 1
+
+
+def _is_sep_byte(b) -> bool:
+    if b <= 32:
+        return True
+    if b == 44 or b == 46 or b == 58 or b == 59 or b == 47:
+        return True
+    return b == 40 or b == 41 or b == 35 or b == 45 or b == 124 or b == 91 or b == 93
+
+
+def _lower_ascii(s) -> String:
+    n = len(s)
+    sb = sb_new(n + 1)
+    i = 0
+    while i < n:
+        c = int(s[i])
+        if c >= 65 and c <= 90:
+            sb_push_byte(mut(sb), u8(c + 32))
+        else:
+            sb_push_byte(mut(sb), u8(c))
+        i = i + 1
+    return sb_to_str(sb)
+
+
+def _str_own(v) -> String:
+    sb = sb_new(len(v) + 1)
+    sb_push(mut(sb), v)
+    return sb_to_str(sb)
+
+
+def _sb_push_json_escaped(sb, s) -> void:
+    sb_push_byte(mut(sb), u8(34))
+    n = len(s)
+    i = 0
+    while i < n:
+        c = int(s[i])
+        if c == 34:
+            sb_push(mut(sb), "\\\"")
+        elif c == 92:
+            sb_push(mut(sb), "\\\\")
+        elif c == 10:
+            sb_push(mut(sb), "\\n")
+        elif c == 13:
+            sb_push(mut(sb), "\\r")
+        elif c == 9:
+            sb_push(mut(sb), "\\t")
+        elif c >= 32:
+            sb_push_byte(mut(sb), u8(c))
+        i = i + 1
+    sb_push_byte(mut(sb), u8(34))
+
+
+def _sb_push_score_x100(sb, sc) -> void:
+    whole = sc // 100
+    frac = (sc % 100) // 10
+    sb_push_int(mut(sb), whole)
+    sb_push_byte(mut(sb), u8(46))
+    sb_push_int(mut(sb), frac)
+
+
+def _print_help() -> void:
+    print("pa-search — Zero-libc Pa intelligent search CLI (pa-ragd + fs_mmap_ro)")
+    print("")
+    print("Usage:")
+    print("  pa-search \"<query>\" [options]")
+    print("")
+    print("Options:")
+    print("  --top N          Max results (default 5, max 20)")
+    print("  --scope S        all | docs | chat | code (default: all)")
+    print("  --dir PATH       Target directory (default: $PWD)")
+    print("  --wg ID          Explicit pa-ragd workgroup ID")
+    print("  --local          Bypass pa-ragd; scan directory with zero-copy fs_mmap_ro")
+    print("  --agent          Compact token-budgeted output for AI coding agents")
+    print("  --max-chars N    Total character budget in --agent mode (default: 1800)")
+    print("  --raw            Print raw chunk text for piping")
+    print("  --json           Output structured JSON")
+    print("  --no-color       Disable ANSI colors")
+    print("  -h, --help       Show this help")
+
+
+def _parse_cli() -> SearchConfig:
+    n = cli_argc()
+    qsb = sb_new(128)
+    scope = _str_own("all")
+    cwd = env_get("PWD")
+    if len(cwd) == 0:
+        cwd = _str_own(".")
+    dir_explicit = False
+    wg_ov = _str_own("")
+    top_k = 5
+    max_chars = 1800
+    force_local = False
+    mode_json = False
+    mode_raw = False
+    mode_agent = False
+    no_color = env_has("NO_COLOR")
+    show_help = False
+
+    i = 1
+    while i < n:
+        a = cli_arg(i)
+        if a == "-h" or a == "--help":
+            show_help = True
+        elif a == "--json":
+            mode_json = True
+        elif a == "--raw":
+            mode_raw = True
+        elif a == "--agent":
+            mode_agent = True
+        elif a == "--local":
+            force_local = True
+        elif a == "--no-color":
+            no_color = True
+        elif a == "--top" and i + 1 < n:
+            i = i + 1
+            top_k = str_try_parse_i64(cli_arg(i), 5)
+        elif str_starts_with(a, "--top="):
+            top_k = str_try_parse_i64(a[6:len(a)], 5)
+        elif a == "--max-chars" and i + 1 < n:
+            i = i + 1
+            max_chars = str_try_parse_i64(cli_arg(i), 1800)
+        elif str_starts_with(a, "--max-chars="):
+            max_chars = str_try_parse_i64(a[12:len(a)], 1800)
+        elif a == "--scope" and i + 1 < n:
+            i = i + 1
+            scope = _str_own(cli_arg(i))
+        elif str_starts_with(a, "--scope="):
+            scope = _str_own(a[8:len(a)])
+        elif a == "--dir" and i + 1 < n:
+            i = i + 1
+            cwd = _str_own(cli_arg(i))
+            dir_explicit = True
+        elif str_starts_with(a, "--dir="):
+            cwd = _str_own(a[6:len(a)])
+            dir_explicit = True
+        elif a == "--wg" and i + 1 < n:
+            i = i + 1
+            wg_ov = _str_own(cli_arg(i))
+        elif str_starts_with(a, "--wg="):
+            wg_ov = _str_own(a[5:len(a)])
+        elif not str_starts_with(a, "-"):
+            if len(sb_view(qsb)) > 0:
+                sb_push_byte(mut(qsb), u8(32))
+            sb_push(mut(qsb), a)
+        i = i + 1
+
+    if top_k < 1:
+        top_k = 1
+    if top_k > 20:
+        top_k = 20
+    if max_chars < 300:
+        max_chars = 300
+    if max_chars > 12000:
+        max_chars = 12000
+
+    return SearchConfig(
+        query=sb_to_str(qsb),
+        scope=scope,
+        cwd=cwd,
+        dir_explicit=dir_explicit,
+        wg_override=wg_ov,
+        top_k=top_k,
+        max_chars=max_chars,
+        force_local=force_local,
+        mode_json=mode_json,
+        mode_raw=mode_raw,
+        mode_agent=mode_agent,
+        no_color=no_color,
+        show_help=show_help,
+    )
+
+
+def _strip_trailing_slash(s) -> str_view:
+    n = len(s)
+    while n > 1 and int(s[n - 1]) == 47:
+        n = n - 1
+    return s[0:n]
+
+
+def _path_is_within(child, parent) -> bool:
+    c = _strip_trailing_slash(child)
+    p = _strip_trailing_slash(parent)
+    if c == p:
+        return True
+    pn = len(p)
+    if pn == 1 and int(p[0]) == 47:
+        return len(c) > 0 and int(c[0]) == 47
+    if len(c) > pn and c[0:pn] == p and int(c[pn]) == 47:
+        return True
+    return False
+
+
+def _daemon_tsv_path() -> String:
+    sb = sb_new(160)
+    if env_has("AI_CONSOLE_DATA_DIR"):
+        base = env_get("AI_CONSOLE_DATA_DIR")
+        if len(base) > 0:
+            sb_push(mut(sb), _strip_trailing_slash(base[0:len(base)]))
+            sb_push(mut(sb), "/rag/daemon.tsv")
+            return sb_to_str(sb)
+    home = env_get("HOME")
+    sb_push(mut(sb), _strip_trailing_slash(home[0:len(home)]))
+    sb_push(mut(sb), "/.local/share/ai-web-console/rag/daemon.tsv")
+    return sb_to_str(sb)
+
+
+def _discover_daemon(cwd, wg_override) -> DaemonMatch:
+    dpath = _daemon_tsv_path()
+    dv = dpath[0:len(dpath)]
+    if not fs_exists(dv):
+        return DaemonMatch(found=False, port=0, wg_id=_str_own(""), wg_name=_str_own(""))
+    txt = fs_read_text(dv)
+    s = txt[0:len(txt)]
+    n = len(s)
+    port = 0
+    best_wg = ""
+    best_name = ""
+    best_len = -1
+    pos = 0
+    while pos < n:
+        nl = str_find_from(s, "\n", pos)
+        le = nl if nl >= 0 else n
+        if le > pos and int(s[le - 1]) == 13:
+            le = le - 1
+        line = s[pos:le]
+        if str_starts_with(line, "PORT\t"):
+            port = str_try_parse_i64(line[5:len(line)], 0)
+        elif str_starts_with(line, "WG\t"):
+            rest = line[3:len(line)]
+            t1 = str_find(rest, "\t")
+            if t1 > 0:
+                wid = rest[0:t1]
+                r2 = rest[t1 + 1:len(rest)]
+                t2 = str_find(r2, "\t")
+                wcwd = r2[0:t2] if t2 > 0 else r2
+                wname = r2[t2 + 1:len(r2)] if t2 > 0 else wid
+                if len(wg_override) > 0:
+                    if wid == wg_override:
+                        best_wg = wid
+                        best_name = wname
+                        best_len = 999999
+                elif _path_is_within(cwd, wcwd) and len(wcwd) > best_len:
+                    best_wg = wid
+                    best_name = wname
+                    best_len = len(wcwd)
+        if nl < 0:
+            break
+        pos = nl + 1
+
+    if port <= 0 or len(best_wg) == 0:
+        return DaemonMatch(found=False, port=0, wg_id=_str_own(""), wg_name=_str_own(""))
+    return DaemonMatch(found=True, port=port, wg_id=_str_own(best_wg), wg_name=_str_own(best_name))
+
+
+def _hit_pool_new(top_k) -> HitPool:
+    return HitPool(
+        count=0,
+        top_k=top_k,
+        buf=sb_new(4096),
+        top_sc=[],
+        top_eid=[],
+        kind_s=[],
+        kind_e=[],
+        src_s=[],
+        src_e=[],
+        title_s=[],
+        title_e=[],
+        lines_s=[],
+        lines_e=[],
+        upd_s=[],
+        upd_e=[],
+        body_s=[],
+        body_e=[],
+    )
+
+
+def _pool_append_str(pool, s) -> int:
+    off = len(sb_view(pool.buf))
+    sb_push(mut(pool.buf), s)
+    return off
+
+
+def _hit_pool_push(pool, score, kind, source, title, line_range, upd, body) -> void:
+    if score <= 0:
+        return
+    if pool.count >= pool.top_k and score <= pool.top_sc[pool.top_k - 1]:
+        return
+
+    eid = len(pool.kind_s)
+    ks = _pool_append_str(mut(pool), kind)
+    pool.kind_s.append(ks)
+    pool.kind_e.append(ks + len(kind))
+    ss = _pool_append_str(mut(pool), source)
+    pool.src_s.append(ss)
+    pool.src_e.append(ss + len(source))
+    ts = _pool_append_str(mut(pool), title)
+    pool.title_s.append(ts)
+    pool.title_e.append(ts + len(title))
+    ls = _pool_append_str(mut(pool), line_range)
+    pool.lines_s.append(ls)
+    pool.lines_e.append(ls + len(line_range))
+    us = _pool_append_str(mut(pool), upd)
+    pool.upd_s.append(us)
+    pool.upd_e.append(us + len(upd))
+    bs = _pool_append_str(mut(pool), body)
+    pool.body_s.append(bs)
+    pool.body_e.append(bs + len(body))
+
+    if pool.count < pool.top_k:
+        pool.top_sc.append(score)
+        pool.top_eid.append(eid)
+        pool.count = pool.count + 1
+        p = pool.count - 1
+    else:
+        p = pool.top_k - 1
+        pool.top_sc[p] = score
+        pool.top_eid[p] = eid
+
+    while p > 0 and pool.top_sc[p] > pool.top_sc[p - 1]:
+        tmp_s = pool.top_sc[p - 1]
+        pool.top_sc[p - 1] = pool.top_sc[p]
+        pool.top_sc[p] = tmp_s
+        tmp_e = pool.top_eid[p - 1]
+        pool.top_eid[p - 1] = pool.top_eid[p]
+        pool.top_eid[p] = tmp_e
+        p = p - 1
+
+
+def _scope_to_daemon_kind(scope) -> str_view:
+    if scope == "docs":
+        return "doc"
+    if scope == "chat":
+        return "session"
+    if scope == "code":
+        return "code"
+    return "all"
+
+
+def _query_daemon(dm, cfg, pool) -> int:
+    # Returns daemon rag_us (>= 0) on success, or -1 if unreachable/failed.
+    fd = net_connect_v4("127.0.0.1", dm.port)
+    if fd < 0:
+        return -1
+
+    body_sb = sb_new(len(cfg.query) + 128)
+    sb_push(mut(body_sb), "WG:")
+    sb_push(mut(body_sb), dm.wg_id[0:len(dm.wg_id)])
+    sb_push(mut(body_sb), "\nKIND:")
+    sb_push(mut(body_sb), _scope_to_daemon_kind(cfg.scope[0:len(cfg.scope)]))
+    sb_push(mut(body_sb), "\nEXCLUDE:\nTOPK:")
+    sb_push_int(mut(body_sb), cfg.top_k)
+    sb_push(mut(body_sb), "\nQUERY:")
+    sb_push(mut(body_sb), cfg.query[0:len(cfg.query)])
+    sb_push(mut(body_sb), "\n")
+    body_v = sb_view(body_sb)
+
+    req_sb = sb_new(len(body_v) + 160)
+    sb_push(mut(req_sb), "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: ")
+    sb_push_int(mut(req_sb), len(body_v))
+    sb_push(mut(req_sb), "\r\nConnection: close\r\n\r\n")
+    sb_push(mut(req_sb), body_v)
+    wn = net_write(fd, as_bytes(sb_view(req_sb)))
+    if wn <= 0:
+        net_close(fd)
+        return -1
+
+    resp_sb = sb_new(8192)
+    while True:
+        chunk = net_read(fd, 32768)
+        if len(chunk) == 0:
+            break
+        sb_push(mut(resp_sb), from_utf8(chunk))
+        if len(sb_view(resp_sb)) > 2097152:
+            break
+    net_close(fd)
+
+    resp_s = sb_to_str(resp_sb)
+    rv = resp_s[0:len(resp_s)]
+    sep = str_find(rv, "\r\n\r\n")
+    if sep < 0:
+        return -1
+    jbody = rv[sep + 4:len(rv)]
+    doc = json_parse(jbody)
+    if not json_ok(doc):
+        return -1
+    root = json_root(doc)
+    rag_us = json_i64(doc, json_get(doc, root, "rag_us"))
+    hits_tok = json_get(doc, root, "hits")
+    if hits_tok < 0 or json_type(doc, hits_tok) != JSON_ARRAY:
+        return rag_us
+
+    nh = json_len(doc, hits_tok)
+    for i in range(nh):
+        ht = json_at(doc, hits_tok, i)
+        sc = json_i64(doc, json_get(doc, ht, "score_x100"))
+        k_s = json_unescape(doc, json_get(doc, ht, "kind"))
+        src_s = json_unescape(doc, json_get(doc, ht, "source"))
+        tit_s = json_unescape(doc, json_get(doc, ht, "title"))
+        upd_s = json_unescape(doc, json_get(doc, ht, "updated_at"))
+        bod_s = json_unescape(doc, json_get(doc, ht, "body"))
+        _hit_pool_push(
+            pool=mut(pool),
+            score=sc,
+            kind=k_s[0:len(k_s)],
+            source=src_s[0:len(src_s)],
+            title=tit_s[0:len(tit_s)],
+            line_range="",
+            upd=upd_s[0:len(upd_s)],
+            body=bod_s[0:len(bod_s)],
+        )
+    return rag_us
+
+
+def _is_doc_ext(path) -> bool:
+    if str_ends_with(path, ".md") or str_ends_with(path, ".txt") or str_ends_with(path, ".rst"):
+        return True
+    return str_ends_with(path, ".tsv") or str_ends_with(path, ".csv")
+
+
+def _is_code_ext(path) -> bool:
+    if str_ends_with(path, ".pa") or str_ends_with(path, ".paw") or str_ends_with(path, ".py"):
+        return True
+    if str_ends_with(path, ".js") or str_ends_with(path, ".ts") or str_ends_with(path, ".tsx"):
+        return True
+    if str_ends_with(path, ".rs") or str_ends_with(path, ".go") or str_ends_with(path, ".c") or str_ends_with(path, ".h"):
+        return True
+    if str_ends_with(path, ".sh") or str_ends_with(path, ".sql") or str_ends_with(path, ".html") or str_ends_with(path, ".css"):
+        return True
+    return str_ends_with(path, ".json") or str_ends_with(path, ".yaml") or str_ends_with(path, ".yml") or str_ends_with(path, ".toml")
+
+
+def _should_skip_relpath(p) -> bool:
+    if str_starts_with(p, ".git/") or str_contains(p, "/.git/"):
+        return True
+    if str_contains(p, "node_modules/") or str_contains(p, "__pycache__/") or str_contains(p, ".venv/"):
+        return True
+    if str_starts_with(p, "build/") or str_starts_with(p, "dist/") or str_starts_with(p, "target/"):
+        return True
+    return str_starts_with(p, "site/") or str_contains(p, ".min.js") or str_ends_with(p, ".lock")
+
+
+def _file_matches_scope(p, scope) -> bool:
+    if _should_skip_relpath(p):
+        return False
+    if scope == "docs":
+        return _is_doc_ext(p)
+    if scope == "code":
+        return _is_code_ext(p)
+    return _is_doc_ext(p) or _is_code_ext(p)
+
+
+def _list_local_files(cwd) -> String:
+    cmd = proc_cmd("git")
+    proc_cwd(mut(cmd), cwd)
+    proc_arg(mut(cmd), "ls-files")
+    proc_arg(mut(cmd), "--cached")
+    proc_arg(mut(cmd), "--others")
+    proc_arg(mut(cmd), "--exclude-standard")
+    proc_timeout_ms(mut(cmd), 2000)
+    proc_max_output(mut(cmd), 1048576)
+    res = proc_run(cmd)
+    if proc_ok(res):
+        out = proc_stdout(res)
+        if len(out) > 0:
+            return _str_own(out)
+
+    fcmd = proc_cmd("find")
+    proc_cwd(mut(fcmd), cwd)
+    proc_arg(mut(fcmd), ".")
+    proc_arg(mut(fcmd), "-maxdepth")
+    proc_arg(mut(fcmd), "5")
+    proc_arg(mut(fcmd), "-type")
+    proc_arg(mut(fcmd), "f")
+    proc_timeout_ms(mut(fcmd), 2500)
+    proc_max_output(mut(fcmd), 1048576)
+    fres = proc_run(fcmd)
+    if proc_ok(fres):
+        return _str_own(proc_stdout(fres))
+    return _str_own("")
+
+
+def _build_query_grams(q_low) -> Map[str_view, int]:
+    grams = map_str_int()
+    n = len(q_low)
+    pos = 0
+    prev_s = -1
+    while pos < n:
+        b = int(q_low[pos])
+        step = _utf8_step(q_low, pos)
+        nxt = pos + step
+        if nxt > n:
+            break
+        if _is_sep_byte(b):
+            prev_s = -1
+            pos = nxt
+            continue
+        if prev_s >= 0:
+            gram = q_low[prev_s:nxt]
+            grams.set(gram, 1)
+        prev_s = pos
+        pos = nxt
+    return grams
+
+
+def _token_match_bonus(q_trim, path_low, title_low, body_low) -> int:
+    bonus = 0
+    ql = len(q_trim)
+    if ql >= 2 and ql <= 64:
+        if str_contains(title_low, q_trim) or str_contains(path_low, q_trim):
+            bonus = bonus + 2400
+        elif str_contains(body_low, q_trim):
+            bonus = bonus + 1500
+    pos = 0
+    while pos < ql:
+        while pos < ql and int(q_trim[pos]) <= 32:
+            pos = pos + 1
+        if pos >= ql:
+            break
+        end = pos
+        while end < ql and int(q_trim[end]) > 32:
+            end = end + 1
+        tok = q_trim[pos:end]
+        if len(tok) >= 2:
+            if str_contains(title_low, tok) or str_contains(path_low, tok):
+                bonus = bonus + 900
+            elif str_contains(body_low, tok):
+                bonus = bonus + 500
+        pos = end
+    return bonus
+
+
+def _score_chunk_against_query(q_grams, q_trim, path_low, title_low, body_low) -> int:
+    matched_tf = map_str_int()
+    total_hits = 0
+    uniq_hits = 0
+
+    # Score body bi-grams
+    n = len(body_low)
+    pos = 0
+    prev_s = -1
+    while pos < n:
+        b = int(body_low[pos])
+        step = _utf8_step(body_low, pos)
+        nxt = pos + step
+        if nxt > n:
+            break
+        if _is_sep_byte(b):
+            prev_s = -1
+            pos = nxt
+            continue
+        if prev_s >= 0:
+            g = body_low[prev_s:nxt]
+            if q_grams.has(g):
+                cur = matched_tf.get(g, 0)
+                if cur == 0:
+                    uniq_hits = uniq_hits + 1
+                matched_tf.set(g, cur + 1)
+                total_hits = total_hits + 1
+        prev_s = pos
+        pos = nxt
+
+    # Score path + title with 2x weight
+    tn = len(title_low)
+    pos = 0
+    prev_s = -1
+    while pos < tn:
+        b = int(title_low[pos])
+        step = _utf8_step(title_low, pos)
+        nxt = pos + step
+        if nxt > tn:
+            break
+        if _is_sep_byte(b):
+            prev_s = -1
+            pos = nxt
+            continue
+        if prev_s >= 0:
+            g = title_low[prev_s:nxt]
+            if q_grams.has(g):
+                cur = matched_tf.get(g, 0)
+                if cur == 0:
+                    uniq_hits = uniq_hits + 1
+                matched_tf.set(g, cur + 2)
+                total_hits = total_hits + 2
+        prev_s = pos
+        pos = nxt
+
+    if uniq_hits == 0:
+        return 0
+    # BM25-like length-normalized integer score (x100) + exact token boost
+    dl = n if n > 80 else 80
+    tf_norm = (total_hits * 220 * 400) // (total_hits * 100 + 30 * 400 + 90 * dl)
+    score = uniq_hits * 80 + tf_norm * 10 + _token_match_bonus(q_trim, path_low, title_low, body_low)
+    return score
+
+
+def _is_chunk_boundary(line, is_md) -> bool:
+    tl = str_trim(line)
+    if len(tl) == 0:
+        return False
+    if is_md:
+        return str_starts_with(tl, "# ") or str_starts_with(tl, "## ") or str_starts_with(tl, "### ")
+    if int(line[0]) != 32 and int(line[0]) != 9:
+        if str_starts_with(line, "def ") or str_starts_with(line, "class ") or str_starts_with(line, "fn "):
+            return True
+        if str_starts_with(line, "func ") or str_starts_with(line, "function ") or str_starts_with(line, "export "):
+            return True
+    return False
+
+
+def _format_line_range(s_line, e_line) -> String:
+    sb = sb_new(24)
+    sb_push_byte(mut(sb), u8(76))
+    sb_push_int(mut(sb), s_line)
+    sb_push(mut(sb), "-L")
+    sb_push_int(mut(sb), e_line)
+    return sb_to_str(sb)
+
+
+def _has_nul_prefix(raw) -> bool:
+    lim = len(raw)
+    if lim > 512:
+        lim = 512
+    for i in range(lim):
+        if int(raw[i]) == 0:
+            return True
+    return False
+
+
+def _flush_chunk_slice(s, low, path_low, heading, cs, ce, q_grams, q_trim) -> int:
+    if ce <= cs:
+        return 0
+    hl_s = _lower_ascii(heading)
+    return _score_chunk_against_query(
+        q_grams=q_grams,
+        q_trim=q_trim,
+        path_low=path_low,
+        title_low=hl_s[0:len(hl_s)],
+        body_low=low[cs:ce],
+    )
+
+
+def _trim_chunk_end(s, cs, ce_in) -> int:
+    ce = ce_in
+    while ce > cs and (int(s[ce - 1]) == 10 or int(s[ce - 1]) == 13):
+        ce = ce - 1
+    return ce
+
+
+def _scan_one_file(full_path, rel_path, q_grams, q_trim, pool) -> void:
+    sz = fs_file_size(full_path)
+    if sz <= 0 or sz > 262144:
+        return
+    raw = fs_mmap_ro(full_path)
+    if len(raw) == 0:
+        return
+    if _has_nul_prefix(raw):
+        fs_munmap_ro(raw)
+        return
+
+    s = from_utf8(raw)
+    low_s = _lower_ascii(s)
+    low = low_s[0:len(low_s)]
+    path_low_s = _lower_ascii(rel_path)
+    path_low = path_low_s[0:len(path_low_s)]
+    is_md = _is_doc_ext(rel_path)
+    kind_v = "doc" if is_md else "code"
+
+    n = len(s)
+    pos = 0
+    line_no = 1
+    chunk_start = 0
+    chunk_start_line = 1
+    chunk_lines = 0
+    cur_heading = rel_path
+
+    while pos < n:
+        nl = str_find_from(s, "\n", pos)
+        le = nl if nl >= 0 else n
+        line_v = s[pos:le]
+        is_bnd = _is_chunk_boundary(line_v, is_md)
+        if chunk_lines > 0 and (is_bnd or chunk_lines >= 36):
+            ce = _trim_chunk_end(s, chunk_start, pos)
+            sc = _flush_chunk_slice(
+                s=s, low=low, path_low=path_low, heading=cur_heading,
+                cs=chunk_start, ce=ce, q_grams=q_grams, q_trim=q_trim,
+            )
+            if sc > 0:
+                lr_s = _format_line_range(chunk_start_line, line_no - 1)
+                _hit_pool_push(
+                    pool=mut(pool), score=sc, kind=kind_v, source=rel_path,
+                    title=cur_heading, line_range=lr_s[0:len(lr_s)], upd="", body=s[chunk_start:ce],
+                )
+            chunk_start = pos
+            chunk_start_line = line_no
+            chunk_lines = 0
+            if is_bnd:
+                cur_heading = str_trim(line_v)
+        elif chunk_lines == 0 and is_bnd:
+            cur_heading = str_trim(line_v)
+
+        chunk_lines = chunk_lines + 1
+        line_no = line_no + 1
+        if nl < 0:
+            break
+        pos = nl + 1
+
+    if chunk_start < n:
+        ce = _trim_chunk_end(s, chunk_start, n)
+        sc = _flush_chunk_slice(
+            s=s, low=low, path_low=path_low, heading=cur_heading,
+            cs=chunk_start, ce=ce, q_grams=q_grams, q_trim=q_trim,
+        )
+        if sc > 0:
+            lr_s = _format_line_range(chunk_start_line, line_no - 1)
+            _hit_pool_push(
+                pool=mut(pool), score=sc, kind=kind_v, source=rel_path,
+                title=cur_heading, line_range=lr_s[0:len(lr_s)], upd="", body=s[chunk_start:ce],
+            )
+
+    fs_munmap_ro(raw)
+
+
+def _search_local_mmap(cfg, pool) -> int:
+    t0 = now_ns()
+    cwd_v = _strip_trailing_slash(cfg.cwd[0:len(cfg.cwd)]) if cfg.dir_explicit else "."
+    scope_v = cfg.scope[0:len(cfg.scope)]
+    q_low_s = _lower_ascii(cfg.query[0:len(cfg.query)])
+    q_low = q_low_s[0:len(q_low_s)]
+    q_trim = str_trim(q_low)
+    q_grams = _build_query_grams(q_low)
+
+    files_s = _list_local_files(cwd_v)
+    fs_v = files_s[0:len(files_s)]
+    fn = len(fs_v)
+    pos = 0
+    scanned = 0
+    while pos < fn and scanned < 400:
+        nl = str_find_from(fs_v, "\n", pos)
+        le = nl if nl >= 0 else fn
+        if le > pos and int(fs_v[le - 1]) == 13:
+            le = le - 1
+        rel = str_trim(fs_v[pos:le])
+        if str_starts_with(rel, "./"):
+            rel = rel[2:len(rel)]
+        if len(rel) > 0 and _file_matches_scope(rel, scope_v):
+            fp_sb = sb_new(len(cwd_v) + len(rel) + 2)
+            sb_push(mut(fp_sb), cwd_v)
+            sb_push_byte(mut(fp_sb), u8(47))
+            sb_push(mut(fp_sb), rel)
+            fp_v = sb_view(fp_sb)
+            _scan_one_file(
+                full_path=fp_v,
+                rel_path=rel,
+                q_grams=q_grams,
+                q_trim=q_trim,
+                pool=mut(pool),
+            )
+            scanned = scanned + 1
+        if nl < 0:
+            break
+        pos = nl + 1
+
+    return (now_ns() - t0) // 1000
+
+
+def _emit_json(pool, mode_label, scope, elapsed_us, wg_id) -> void:
+    bv = sb_view(pool.buf)
+    sb = sb_new(4096)
+    sb_push(mut(sb), "{\"ok\":true,\"engine\":\"pa-search-zero-libc\",\"mode\":")
+    _sb_push_json_escaped(mut(sb), mode_label)
+    sb_push(mut(sb), ",\"scope\":")
+    _sb_push_json_escaped(mut(sb), scope)
+    sb_push(mut(sb), ",\"elapsed_us\":")
+    sb_push_int(mut(sb), elapsed_us)
+    sb_push(mut(sb), ",\"wg_id\":")
+    _sb_push_json_escaped(mut(sb), wg_id)
+    sb_push(mut(sb), ",\"hits\":[")
+    for i in range(pool.count):
+        eid = pool.top_eid[i]
+        if i > 0:
+            sb_push(mut(sb), ",")
+        sb_push(mut(sb), "{\"kind\":")
+        _sb_push_json_escaped(mut(sb), bv[pool.kind_s[eid]:pool.kind_e[eid]])
+        sb_push(mut(sb), ",\"source\":")
+        _sb_push_json_escaped(mut(sb), bv[pool.src_s[eid]:pool.src_e[eid]])
+        sb_push(mut(sb), ",\"title\":")
+        _sb_push_json_escaped(mut(sb), bv[pool.title_s[eid]:pool.title_e[eid]])
+        sb_push(mut(sb), ",\"lines\":")
+        _sb_push_json_escaped(mut(sb), bv[pool.lines_s[eid]:pool.lines_e[eid]])
+        sb_push(mut(sb), ",\"updated_at\":")
+        _sb_push_json_escaped(mut(sb), bv[pool.upd_s[eid]:pool.upd_e[eid]])
+        sb_push(mut(sb), ",\"score_x100\":")
+        sb_push_int(mut(sb), pool.top_sc[i])
+        sb_push(mut(sb), ",\"body\":")
+        _sb_push_json_escaped(mut(sb), bv[pool.body_s[eid]:pool.body_e[eid]])
+        sb_push(mut(sb), "}")
+    sb_push(mut(sb), "]}")
+    print(sb_view(sb))
+
+
+def _emit_raw(pool) -> void:
+    bv = sb_view(pool.buf)
+    sb = sb_new(4096)
+    for i in range(pool.count):
+        eid = pool.top_eid[i]
+        if i > 0:
+            sb_push(mut(sb), "\n---\n")
+        sb_push(mut(sb), "# ")
+        sb_push(mut(sb), bv[pool.src_s[eid]:pool.src_e[eid]])
+        ln_v = bv[pool.lines_s[eid]:pool.lines_e[eid]]
+        if len(ln_v) > 0:
+            sb_push_byte(mut(sb), u8(58))
+            sb_push(mut(sb), ln_v)
+        sb_push(mut(sb), " | ")
+        sb_push(mut(sb), bv[pool.title_s[eid]:pool.title_e[eid]])
+        sb_push(mut(sb), "\n")
+        sb_push(mut(sb), bv[pool.body_s[eid]:pool.body_e[eid]])
+    print(sb_view(sb))
+
+
+def _push_trimmed_utf8(sb, s, max_bytes) -> int:
+    n = len(s)
+    if n <= max_bytes:
+        sb_push(mut(sb), s)
+        return n
+    cut = max_bytes
+    while cut > 0 and (int(s[cut]) & 192) == 128:
+        cut = cut - 1
+    sb_push(mut(sb), s[0:cut])
+    sb_push(mut(sb), "...")
+    return cut + 3
+
+
+def _emit_agent(pool, mode_label, scope, elapsed_us, max_chars) -> void:
+    bv = sb_view(pool.buf)
+    seen = map_str_int()
+    out = sb_new(max_chars + 256)
+    used = 0
+    emitted = 0
+    per_hit_cap = max_chars // (pool.count if pool.count > 0 else 1)
+    if per_hit_cap < 180:
+        per_hit_cap = 180
+
+    body_sb = sb_new(max_chars + 256)
+    for i in range(pool.count):
+        eid = pool.top_eid[i]
+        src_v = bv[pool.src_s[eid]:pool.src_e[eid]]
+        tit_v = bv[pool.title_s[eid]:pool.title_e[eid]]
+        ln_v = bv[pool.lines_s[eid]:pool.lines_e[eid]]
+        dedup_sb = sb_new(len(src_v) + len(ln_v) + len(tit_v) + 4)
+        sb_push(mut(dedup_sb), src_v)
+        sb_push_byte(mut(dedup_sb), u8(58))
+        sb_push(mut(dedup_sb), ln_v)
+        sb_push_byte(mut(dedup_sb), u8(124))
+        sb_push(mut(dedup_sb), tit_v)
+        dk_s = sb_to_str(dedup_sb)
+        dk = dk_s[0:len(dk_s)]
+        if seen.has(dk):
+            continue
+        seen.set(dk, 1)
+
+        rem = max_chars - used
+        if rem < 90:
+            break
+        hdr = sb_new(256)
+        sb_push(mut(hdr), "\n[")
+        sb_push_int(mut(hdr), emitted + 1)
+        sb_push(mut(hdr), "] ")
+        sb_push(mut(hdr), bv[pool.kind_s[eid]:pool.kind_e[eid]])
+        sb_push_byte(mut(hdr), u8(32))
+        sb_push(mut(hdr), src_v)
+        if len(ln_v) > 0:
+            sb_push_byte(mut(hdr), u8(58))
+            sb_push(mut(hdr), ln_v)
+        sb_push(mut(hdr), " (")
+        _sb_push_score_x100(mut(hdr), pool.top_sc[i])
+        sb_push(mut(hdr), ") ")
+        sb_push(mut(hdr), tit_v)
+        sb_push_byte(mut(hdr), u8(10))
+        hv = sb_view(hdr)
+        allow = rem - len(hv) - 4
+        if allow < 40:
+            break
+        if allow > per_hit_cap:
+            allow = per_hit_cap
+        sb_push(mut(body_sb), hv)
+        used = used + len(hv)
+        added = _push_trimmed_utf8(mut(body_sb), bv[pool.body_s[eid]:pool.body_e[eid]], allow)
+        sb_push_byte(mut(body_sb), u8(10))
+        used = used + added + 1
+        emitted = emitted + 1
+
+    sb_push(mut(out), "PA_SEARCH mode=")
+    sb_push(mut(out), mode_label)
+    sb_push(mut(out), " scope=")
+    sb_push(mut(out), scope)
+    sb_push(mut(out), " hits=")
+    sb_push_int(mut(out), emitted)
+    sb_push(mut(out), " us=")
+    sb_push_int(mut(out), elapsed_us)
+    sb_push(mut(out), " bytes=")
+    sb_push_int(mut(out), used)
+    sb_push_byte(mut(out), u8(47))
+    sb_push_int(mut(out), max_chars)
+    sb_push(mut(out), sb_view(body_sb))
+    print(sb_view(out))
+
+
+def _push_highlighted_snippet(sb, body, q_trim, use_color) -> void:
+    # Show up to 4 compact lines (max ~280 bytes), highlighting exact query match when ANSI enabled.
+    snip_sb = sb_new(320)
+    n = len(body)
+    pos = 0
+    lines_kept = 0
+    while pos < n and lines_kept < 4 and len(sb_view(snip_sb)) < 260:
+        nl = str_find_from(body, "\n", pos)
+        le = nl if nl >= 0 else n
+        ln = str_trim(body[pos:le])
+        if len(ln) > 0:
+            if lines_kept > 0:
+                sb_push(mut(snip_sb), "\n    ")
+            _ = _push_trimmed_utf8(mut(snip_sb), ln, 110)
+            lines_kept = lines_kept + 1
+        if nl < 0:
+            break
+        pos = nl + 1
+
+    sn_s = sb_to_str(snip_sb)
+    sn = sn_s[0:len(sn_s)]
+    if not use_color or len(q_trim) < 2:
+        sb_push(mut(sb), "    ")
+        sb_push(mut(sb), sn)
+        return
+
+    sn_low_s = _lower_ascii(sn)
+    sn_low = sn_low_s[0:len(sn_low_s)]
+    sb_push(mut(sb), "    ")
+    p = 0
+    ql = len(q_trim)
+    while p < len(sn):
+        hit = str_find_from(sn_low, q_trim, p)
+        if hit < 0:
+            sb_push(mut(sb), sn[p:len(sn)])
+            break
+        sb_push(mut(sb), sn[p:hit])
+        sb_push(mut(sb), "\x1b[1;33m")
+        sb_push(mut(sb), sn[hit:hit + ql])
+        sb_push(mut(sb), "\x1b[0m")
+        p = hit + ql
+
+
+def _append_pretty_header(sb, cfg, mode_label, hit_cnt, elapsed_us, wg_name, use_color) -> void:
+    if use_color:
+        sb_push(mut(sb), "\x1b[1;32mpa-search\x1b[0m \x1b[90m[")
+    else:
+        sb_push(mut(sb), "pa-search [")
+    sb_push(mut(sb), mode_label)
+    sb_push(mut(sb), " · scope=")
+    sb_push(mut(sb), cfg.scope[0:len(cfg.scope)])
+    if len(wg_name) > 0:
+        sb_push(mut(sb), " · wg=")
+        sb_push(mut(sb), wg_name)
+    sb_push(mut(sb), " · ")
+    sb_push_int(mut(sb), hit_cnt)
+    sb_push(mut(sb), " hits · ")
+    if elapsed_us >= 1000:
+        sb_push_int(mut(sb), elapsed_us // 1000)
+        sb_push(mut(sb), ".")
+        sb_push_int(mut(sb), (elapsed_us % 1000) // 100)
+        sb_push(mut(sb), " ms")
+    else:
+        sb_push_int(mut(sb), elapsed_us)
+        sb_push(mut(sb), " us")
+    if use_color:
+        sb_push(mut(sb), "]\x1b[0m")
+    else:
+        sb_push(mut(sb), "]")
+
+
+def _append_pretty_hit(sb, pool, i, q_trim, use_color) -> void:
+    bv = sb_view(pool.buf)
+    eid = pool.top_eid[i]
+    sb_push(mut(sb), "\n\n")
+    if use_color:
+        sb_push(mut(sb), "\x1b[1;36m")
+    sb_push_int(mut(sb), i + 1)
+    sb_push(mut(sb), ". [")
+    sb_push(mut(sb), bv[pool.kind_s[eid]:pool.kind_e[eid]])
+    sb_push(mut(sb), "] ")
+    sb_push(mut(sb), bv[pool.src_s[eid]:pool.src_e[eid]])
+    ln_v = bv[pool.lines_s[eid]:pool.lines_e[eid]]
+    if len(ln_v) > 0:
+        sb_push_byte(mut(sb), u8(58))
+        sb_push(mut(sb), ln_v)
+    if use_color:
+        sb_push(mut(sb), "\x1b[0m  \x1b[33mscore=")
+    else:
+        sb_push(mut(sb), "  score=")
+    _sb_push_score_x100(mut(sb), pool.top_sc[i])
+    if use_color:
+        sb_push(mut(sb), "\x1b[0m\n  \x1b[1m")
+    else:
+        sb_push(mut(sb), "\n  ")
+    sb_push(mut(sb), bv[pool.title_s[eid]:pool.title_e[eid]])
+    if use_color:
+        sb_push(mut(sb), "\x1b[0m\n")
+    else:
+        sb_push(mut(sb), "\n")
+    _push_highlighted_snippet(
+        sb=mut(sb),
+        body=bv[pool.body_s[eid]:pool.body_e[eid]],
+        q_trim=q_trim,
+        use_color=use_color,
+    )
+
+
+def _emit_pretty(pool, cfg, mode_label, elapsed_us, wg_name) -> void:
+    use_color = not cfg.no_color
+    q_low_s = _lower_ascii(cfg.query[0:len(cfg.query)])
+    q_trim = str_trim(q_low_s[0:len(q_low_s)])
+
+    sb = sb_new(4096)
+    _append_pretty_header(
+        sb=mut(sb),
+        cfg=cfg,
+        mode_label=mode_label,
+        hit_cnt=pool.count,
+        elapsed_us=elapsed_us,
+        wg_name=wg_name,
+        use_color=use_color,
+    )
+    if pool.count == 0:
+        sb_push(mut(sb), "\n  (no matches)")
+        print(sb_view(sb))
+        return
+    for i in range(pool.count):
+        _append_pretty_hit(sb=mut(sb), pool=pool, i=i, q_trim=q_trim, use_color=use_color)
+    print(sb_view(sb))
+
+
+def main() -> int:
+    cfg = _parse_cli()
+    if cfg.show_help or len(str_trim(cfg.query[0:len(cfg.query)])) == 0:
+        _print_help()
+        return 0 if cfg.show_help else 1
+
+    scope_v = cfg.scope[0:len(cfg.scope)]
+    pool = _hit_pool_new(cfg.top_k)
+    mode_label = "local-mmap"
+    wg_id_used = ""
+    wg_name_used = ""
+    elapsed_us = 0
+
+    try_daemon = not cfg.force_local
+    dm = DaemonMatch(found=False, port=0, wg_id=_str_own(""), wg_name=_str_own(""))
+    if try_daemon:
+        dm = _discover_daemon(cfg.cwd[0:len(cfg.cwd)], cfg.wg_override[0:len(cfg.wg_override)])
+        if dm.found:
+            t_req = now_ns()
+            dus = _query_daemon(dm=dm, cfg=cfg, pool=mut(pool))
+            if dus >= 0:
+                mode_label = "pa-ragd"
+                wg_id_used = dm.wg_id[0:len(dm.wg_id)]
+                wg_name_used = dm.wg_name[0:len(dm.wg_name)]
+                elapsed_us = (now_ns() - t_req) // 1000
+
+    # Fallback to zero-copy fs_mmap_ro local scan if daemon unavailable or returned 0 hits
+    need_local = (mode_label != "pa-ragd") or (pool.count == 0)
+    if need_local and scope_v != "chat":
+        pool = _hit_pool_new(cfg.top_k)
+        elapsed_us = _search_local_mmap(cfg=cfg, pool=mut(pool))
+        mode_label = "local-mmap"
+        wg_id_used = ""
+        wg_name_used = ""
+
+    if cfg.mode_json:
+        _emit_json(pool=pool, mode_label=mode_label, scope=scope_v, elapsed_us=elapsed_us, wg_id=wg_id_used)
+    elif cfg.mode_raw:
+        _emit_raw(pool)
+    elif cfg.mode_agent:
+        _emit_agent(pool=pool, mode_label=mode_label, scope=scope_v, elapsed_us=elapsed_us, max_chars=cfg.max_chars)
+    else:
+        _emit_pretty(pool=pool, cfg=cfg, mode_label=mode_label, elapsed_us=elapsed_us, wg_name=wg_name_used)
+    return 0

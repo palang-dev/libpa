@@ -1,0 +1,957 @@
+"""pa-ragd: Zero-libc pure-Pa multi-workgroup resident RAG micro-engine for ai-web-console.
+
+Architecture:
+- Single static ELF64 binary compiled with `pac build --backend fast` (zero libc, zero external deps).
+- Memory-maps `corpus_all.bin` and `synonyms_all.tsv` via `fs_mmap_ro` (with clean `fs_munmap_ro` on reload).
+- Maintains per-workgroup isolated UTF-8 character bi-gram inverted index with ASCII case-folding,
+  title boost, synonym expansion, exact-substring bonus, kind filter, and source exclusion.
+- Serves local HTTP on 127.0.0.1:<port>:
+    GET  /api/health
+    POST /api/reload
+    POST /api/stats
+    POST /api/search
+    POST /api/shutdown
+"""
+
+from libpa.bytes import as_bytes, from_utf8
+from libpa.cli import cli_get_opt
+from libpa.io import fs_exists, fs_mmap_ro, fs_munmap_ro
+from libpa.map import map_str_int
+from libpa.net import net_accept, net_close, net_listen, net_read, net_write
+from libpa.string import (
+    sb_new,
+    sb_push,
+    sb_push_byte,
+    sb_push_int,
+    sb_to_str,
+    sb_view,
+    str_contains,
+    str_find,
+    str_find_from,
+    str_trim,
+    str_try_parse_i64,
+)
+from libpa.time import now_ns
+
+
+@struct
+class MultiRagIndex:
+    doc_raw: bytes_view
+    doc_view: str_view
+    doc_lower_s: String
+    syn_raw: bytes_view
+    syn_view: str_view
+    wg_to_id: Map[str_view, int]
+    wg_chunk_cnt: Vec[int]
+    wg_session_cnt: Vec[int]
+    wg_doc_cnt: Vec[int]
+    wg_upload_cnt: Vec[int]
+    wg_code_cnt: Vec[int]
+    wg_avg_dl: Vec[int]
+    chunk_wg: Vec[int]
+    chunk_kind: Vec[int]
+    chunk_id_s: Vec[int]
+    chunk_id_e: Vec[int]
+    chunk_src_s: Vec[int]
+    chunk_src_e: Vec[int]
+    chunk_title_s: Vec[int]
+    chunk_title_e: Vec[int]
+    chunk_upd_s: Vec[int]
+    chunk_upd_e: Vec[int]
+    chunk_body_s: Vec[int]
+    chunk_body_e: Vec[int]
+    chunk_len: Vec[int]
+    term_to_id: Map[str_view, int]
+    term_df: Vec[int]
+    term_head: Vec[int]
+    post_doc: Vec[int]
+    post_tf: Vec[int]
+    post_next: Vec[int]
+    syn_wg_s: Vec[int]
+    syn_wg_e: Vec[int]
+    syn_k_s: Vec[int]
+    syn_k_e: Vec[int]
+    syn_v_s: Vec[int]
+    syn_v_e: Vec[int]
+    index_us: int
+
+
+def _utf8_step(s, pos) -> int:
+    b = int(s[pos])
+    if b < 128:
+        return 1
+    if b >= 240:
+        return 4
+    if b >= 224:
+        return 3
+    if b >= 192:
+        return 2
+    return 1
+
+
+def _is_sep_byte(b) -> bool:
+    if b <= 32:
+        return True
+    if b == 44 or b == 46 or b == 58 or b == 59 or b == 47:
+        return True
+    return b == 40 or b == 41 or b == 35 or b == 45 or b == 124 or b == 91 or b == 93
+
+
+def _lower_ascii(s) -> String:
+    n = len(s)
+    sb = sb_new(n + 1)
+    i = 0
+    while i < n:
+        c = int(s[i])
+        if c >= 65 and c <= 90:
+            sb_push_byte(mut(sb), u8(c + 32))
+        else:
+            sb_push_byte(mut(sb), u8(c))
+        i = i + 1
+    return sb_to_str(sb)
+
+
+def _sb_push_json_escaped(sb, s) -> void:
+    sb_push_byte(mut(sb), u8(34))
+    n = len(s)
+    i = 0
+    while i < n:
+        c = int(s[i])
+        if c == 34:
+            sb_push(mut(sb), "\\\"")
+        elif c == 92:
+            sb_push(mut(sb), "\\\\")
+        elif c == 10:
+            sb_push(mut(sb), "\\n")
+        elif c == 13:
+            sb_push(mut(sb), "\\r")
+        elif c == 9:
+            sb_push(mut(sb), "\\t")
+        elif c >= 32:
+            sb_push_byte(mut(sb), u8(c))
+        i = i + 1
+    sb_push_byte(mut(sb), u8(34))
+
+
+def _kind_to_int(k) -> int:
+    if k == "session":
+        return 1
+    if k == "doc":
+        return 2
+    if k == "upload":
+        return 3
+    if k == "code":
+        return 4
+    return 0
+
+
+def _int_to_kind(k) -> str_view:
+    if k == 1:
+        return "session"
+    if k == 2:
+        return "doc"
+    if k == 3:
+        return "upload"
+    if k == 4:
+        return "code"
+    return "doc"
+
+
+def _ensure_wg_id(idx, wg_key) -> int:
+    wid = idx.wg_to_id.get(wg_key, -1)
+    if wid >= 0:
+        return wid
+    wid = len(idx.wg_chunk_cnt)
+    idx.wg_to_id.set(wg_key, wid)
+    idx.wg_chunk_cnt.append(0)
+    idx.wg_session_cnt.append(0)
+    idx.wg_doc_cnt.append(0)
+    idx.wg_upload_cnt.append(0)
+    idx.wg_code_cnt.append(0)
+    idx.wg_avg_dl.append(0)
+    return wid
+
+
+def _index_range_bigrams(idx, doc_id, s_off, e_off, weight, local_seen) -> int:
+    s = idx.doc_lower_s[0:len(idx.doc_lower_s)]
+    pos = s_off
+    char_cnt = 0
+    prev_s = -1
+    while pos < e_off:
+        b = int(s[pos])
+        step = _utf8_step(s, pos)
+        nxt = pos + step
+        if nxt > e_off:
+            break
+        if _is_sep_byte(b):
+            prev_s = -1
+            pos = nxt
+            continue
+        char_cnt = char_cnt + 1
+        if prev_s >= 0:
+            gram = s[prev_s:nxt]
+            tid = idx.term_to_id.get(gram, -1)
+            if tid < 0:
+                tid = len(idx.term_df)
+                idx.term_to_id.set(gram, tid)
+                idx.term_df.append(0)
+                idx.term_head.append(-1)
+            seen_post = local_seen.get(gram, -1)
+            if seen_post >= 0:
+                idx.post_tf[seen_post] = idx.post_tf[seen_post] + weight
+            else:
+                pidx = len(idx.post_doc)
+                idx.post_doc.append(doc_id)
+                idx.post_tf.append(weight)
+                idx.post_next.append(idx.term_head[tid])
+                idx.term_head[tid] = pidx
+                idx.term_df[tid] = idx.term_df[tid] + 1
+                local_seen.set(gram, pidx)
+        prev_s = pos
+        pos = nxt
+    return char_cnt
+
+
+def _next_line_end(s, pos, n) -> int:
+    nl = str_find_from(s, "\n", pos)
+    if nl < 0:
+        return n
+    return nl
+
+
+def _trim_cr(s, start, end) -> int:
+    if end > start and int(s[end - 1]) == 13:
+        return end - 1
+    return end
+
+
+@struct
+class ChunkSpan:
+    wid: int
+    kind_id: int
+    cid_s: int
+    cid_e: int
+    src_s: int
+    src_e: int
+    title_s: int
+    title_e: int
+    upd_s: int
+    upd_e: int
+    body_s: int
+    body_e: int
+
+
+def _record_chunk(idx, sp) -> void:
+    doc_id = len(idx.chunk_len)
+    idx.chunk_wg.append(sp.wid)
+    idx.chunk_kind.append(sp.kind_id)
+    idx.chunk_id_s.append(sp.cid_s)
+    idx.chunk_id_e.append(sp.cid_e)
+    idx.chunk_src_s.append(sp.src_s)
+    idx.chunk_src_e.append(sp.src_e)
+    idx.chunk_title_s.append(sp.title_s)
+    idx.chunk_title_e.append(sp.title_e)
+    idx.chunk_upd_s.append(sp.upd_s)
+    idx.chunk_upd_e.append(sp.upd_e)
+    idx.chunk_body_s.append(sp.body_s)
+    idx.chunk_body_e.append(sp.body_e)
+
+    local_seen = map_str_int()
+    c0 = 0
+    if sp.kind_id != 1:
+        c0 = _index_range_bigrams(idx=mut(idx), doc_id=doc_id, s_off=sp.src_s, e_off=sp.src_e, weight=2, local_seen=mut(local_seen))
+    c1 = _index_range_bigrams(idx=mut(idx), doc_id=doc_id, s_off=sp.title_s, e_off=sp.title_e, weight=2, local_seen=mut(local_seen))
+    c2 = _index_range_bigrams(idx=mut(idx), doc_id=doc_id, s_off=sp.body_s, e_off=sp.body_e, weight=1, local_seen=mut(local_seen))
+    dl = c0 + c1 + c2
+    if dl <= 0:
+        dl = 1
+    idx.chunk_len.append(dl)
+    idx.wg_chunk_cnt[sp.wid] = idx.wg_chunk_cnt[sp.wid] + 1
+    idx.wg_avg_dl[sp.wid] = idx.wg_avg_dl[sp.wid] + dl
+    if sp.kind_id == 1:
+        idx.wg_session_cnt[sp.wid] = idx.wg_session_cnt[sp.wid] + 1
+    elif sp.kind_id == 2:
+        idx.wg_doc_cnt[sp.wid] = idx.wg_doc_cnt[sp.wid] + 1
+    elif sp.kind_id == 3:
+        idx.wg_upload_cnt[sp.wid] = idx.wg_upload_cnt[sp.wid] + 1
+    elif sp.kind_id == 4:
+        idx.wg_code_cnt[sp.wid] = idx.wg_code_cnt[sp.wid] + 1
+
+
+def _parse_one_chunk(idx, pos, n) -> int:
+    s = idx.doc_view
+    l1_e = _next_line_end(s, pos, n)
+    if l1_e >= n:
+        return n
+    wg_v = s[pos:_trim_cr(s, pos, l1_e)]
+    p2 = l1_e + 1
+    l2_e = _next_line_end(s, p2, n)
+    if l2_e >= n:
+        return n
+    cid_e = _trim_cr(s, p2, l2_e)
+    p3 = l2_e + 1
+    l3_e = _next_line_end(s, p3, n)
+    if l3_e >= n:
+        return n
+    kind_id = _kind_to_int(s[p3:_trim_cr(s, p3, l3_e)])
+    p4 = l3_e + 1
+    l4_e = _next_line_end(s, p4, n)
+    if l4_e >= n:
+        return n
+    src_e = _trim_cr(s, p4, l4_e)
+    p5 = l4_e + 1
+    l5_e = _next_line_end(s, p5, n)
+    if l5_e >= n:
+        return n
+    title_e = _trim_cr(s, p5, l5_e)
+    p6 = l5_e + 1
+    l6_e = _next_line_end(s, p6, n)
+    if l6_e >= n:
+        return n
+    upd_e = _trim_cr(s, p6, l6_e)
+    bs = l6_e + 1
+    nxt_rec = str_find_from(s, "\x1eCHUNK\n", bs)
+    be = nxt_rec if nxt_rec >= 0 else n
+    while be > bs and (int(s[be - 1]) == 10 or int(s[be - 1]) == 13):
+        be = be - 1
+
+    wid = _ensure_wg_id(idx=mut(idx), wg_key=wg_v)
+    sp = ChunkSpan(
+        wid=wid,
+        kind_id=kind_id,
+        cid_s=p2,
+        cid_e=cid_e,
+        src_s=p4,
+        src_e=src_e,
+        title_s=p5,
+        title_e=title_e,
+        upd_s=p6,
+        upd_e=upd_e,
+        body_s=bs,
+        body_e=be,
+    )
+    _record_chunk(idx=mut(idx), sp=sp)
+    if nxt_rec < 0:
+        return n
+    return nxt_rec + 7
+
+
+def _parse_corpus_all(idx) -> void:
+    s = idx.doc_view
+    n = len(s)
+    if n == 0:
+        return
+    pos = str_find_from(s, "\x1eCHUNK\n", 0)
+    if pos < 0:
+        return
+    pos = pos + 7
+    while pos < n:
+        pos = _parse_one_chunk(idx=mut(idx), pos=pos, n=n)
+    nwg = len(idx.wg_chunk_cnt)
+    for w in range(nwg):
+        cnt = idx.wg_chunk_cnt[w]
+        if cnt > 0:
+            avg = idx.wg_avg_dl[w] // cnt
+            idx.wg_avg_dl[w] = avg if avg > 0 else 1
+        else:
+            idx.wg_avg_dl[w] = 1
+
+
+def _load_synonyms(idx, syn_path) -> void:
+    if not fs_exists(syn_path):
+        return
+    raw = fs_mmap_ro(syn_path)
+    idx.syn_raw = raw
+    idx.syn_view = from_utf8(raw)
+    s = idx.syn_view
+    n = len(s)
+    i = 0
+    while i < n:
+        nl = str_find_from(s, "\n", i)
+        le = nl if nl >= 0 else n
+        le = _trim_cr(s, i, le)
+        t1 = str_find_from(s, "\t", i)
+        if t1 > i and t1 < le:
+            t2 = str_find_from(s, "\t", t1 + 1)
+            if t2 > t1 and t2 < le:
+                idx.syn_wg_s.append(i)
+                idx.syn_wg_e.append(t1)
+                idx.syn_k_s.append(t1 + 1)
+                idx.syn_k_e.append(t2)
+                idx.syn_v_s.append(t2 + 1)
+                idx.syn_v_e.append(le)
+        if nl < 0:
+            break
+        i = nl + 1
+
+
+def rag_build_multi_index(corpus_path, syn_path) -> MultiRagIndex:
+    t0 = now_ns()
+    doc_raw = as_bytes("")
+    doc_v = ""
+    if fs_exists(corpus_path):
+        doc_raw = fs_mmap_ro(corpus_path)
+        doc_v = from_utf8(doc_raw)
+    doc_low_s = _lower_ascii(doc_v)
+    idx = MultiRagIndex(
+        doc_raw=doc_raw,
+        doc_view=doc_v,
+        doc_lower_s=doc_low_s,
+        syn_raw=as_bytes(""),
+        syn_view="",
+        wg_to_id=map_str_int(),
+        wg_chunk_cnt=[],
+        wg_session_cnt=[],
+        wg_doc_cnt=[],
+        wg_upload_cnt=[],
+        wg_code_cnt=[],
+        wg_avg_dl=[],
+        chunk_wg=[],
+        chunk_kind=[],
+        chunk_id_s=[],
+        chunk_id_e=[],
+        chunk_src_s=[],
+        chunk_src_e=[],
+        chunk_title_s=[],
+        chunk_title_e=[],
+        chunk_upd_s=[],
+        chunk_upd_e=[],
+        chunk_body_s=[],
+        chunk_body_e=[],
+        chunk_len=[],
+        term_to_id=map_str_int(),
+        term_df=[],
+        term_head=[],
+        post_doc=[],
+        post_tf=[],
+        post_next=[],
+        syn_wg_s=[],
+        syn_wg_e=[],
+        syn_k_s=[],
+        syn_k_e=[],
+        syn_v_s=[],
+        syn_v_e=[],
+        index_us=0,
+    )
+    _parse_corpus_all(mut(idx))
+    _load_synonyms(idx=mut(idx), syn_path=syn_path)
+    idx.index_us = (now_ns() - t0) // 1000
+    return idx
+
+
+def _release_mmaps(idx) -> void:
+    if len(idx.doc_raw) > 0:
+        fs_munmap_ro(idx.doc_raw)
+    if len(idx.syn_raw) > 0:
+        fs_munmap_ro(idx.syn_raw)
+
+
+def _expand_query_syns(idx, wg_key, query_low, hit_syns_sb) -> String:
+    qsb = sb_new(len(query_low) + 128)
+    sb_push(mut(qsb), query_low)
+    ns = len(idx.syn_k_s)
+    hit_cnt = 0
+    for i in range(ns):
+        swg = idx.syn_view[idx.syn_wg_s[i]:idx.syn_wg_e[i]]
+        if swg != wg_key and swg != "*":
+            continue
+        k = idx.syn_view[idx.syn_k_s[i]:idx.syn_k_e[i]]
+        k_low_s = _lower_ascii(k)
+        k_low = k_low_s[0:len(k_low_s)]
+        if len(k_low) > 0 and str_contains(query_low, k_low):
+            v = idx.syn_view[idx.syn_v_s[i]:idx.syn_v_e[i]]
+            v_low_s = _lower_ascii(v)
+            sb_push_byte(mut(qsb), u8(32))
+            sb_push(mut(qsb), v_low_s[0:len(v_low_s)])
+            if hit_cnt > 0:
+                sb_push(mut(hit_syns_sb), ",")
+            _sb_push_json_escaped(mut(hit_syns_sb), k)
+            hit_cnt = hit_cnt + 1
+    return sb_to_str(qsb)
+
+
+def _chunk_matches_filter(idx, did, wid, kind_filter, exclude_src) -> bool:
+    if idx.chunk_wg[did] != wid:
+        return False
+    if kind_filter != 0 and idx.chunk_kind[did] != kind_filter:
+        return False
+    if len(exclude_src) > 0:
+        if idx.doc_view[idx.chunk_src_s[did]:idx.chunk_src_e[did]] == exclude_src:
+            return False
+    return True
+
+
+def _add_term_bm25_wg(idx, scores, wid, kind_filter, exclude_src, wg_ndocs, avg, tid) -> void:
+    df = idx.term_df[tid]
+    idf_x100 = ((wg_ndocs * 2 + 1) * 100) // (df + 1)
+    if idf_x100 < 10:
+        idf_x100 = 10
+    p = idx.term_head[tid]
+    while p >= 0:
+        did = idx.post_doc[p]
+        if _chunk_matches_filter(idx=idx, did=did, wid=wid, kind_filter=kind_filter, exclude_src=exclude_src):
+            tf = idx.post_tf[p]
+            dl = idx.chunk_len[did]
+            num = tf * 220 * avg
+            den = tf * 100 * avg + 30 * avg + 90 * dl
+            if den <= 0:
+                den = 1
+            tf_x100 = (num * 100) // den
+            scores[did] = scores[did] + ((idf_x100 * tf_x100) // 100)
+        p = idx.post_next[p]
+
+
+def _token_bonus_for_doc(q_trim, sl, tl, bl) -> int:
+    bonus = 0
+    ql = len(q_trim)
+    if str_contains(tl, q_trim) or str_contains(sl, q_trim):
+        bonus = bonus + 1800
+    elif str_contains(bl, q_trim):
+        bonus = bonus + 900
+    pos = 0
+    while pos < ql:
+        while pos < ql and int(q_trim[pos]) <= 32:
+            pos = pos + 1
+        if pos >= ql:
+            break
+        end = pos
+        while end < ql and int(q_trim[end]) > 32:
+            end = end + 1
+        tok = q_trim[pos:end]
+        if len(tok) >= 2 and len(tok) < ql:
+            if str_contains(tl, tok) or str_contains(sl, tok):
+                bonus = bonus + 600
+            elif str_contains(bl, tok):
+                bonus = bonus + 300
+        pos = end
+    return bonus
+
+
+def _apply_exact_bonus(idx, scores, wid, kind_filter, exclude_src, q_trim) -> void:
+    ql = len(q_trim)
+    if ql < 2 or ql > 64:
+        return
+    ndocs = len(scores)
+    max_sc = 0
+    for d in range(ndocs):
+        if scores[d] > max_sc:
+            max_sc = scores[d]
+    if max_sc <= 0:
+        return
+    thresh = max_sc // 3
+    if thresh < 1:
+        thresh = 1
+    dl_v = idx.doc_lower_s[0:len(idx.doc_lower_s)]
+    for d in range(ndocs):
+        if scores[d] < thresh:
+            continue
+        if not _chunk_matches_filter(idx=idx, did=d, wid=wid, kind_filter=kind_filter, exclude_src=exclude_src):
+            continue
+        sl = dl_v[idx.chunk_src_s[d]:idx.chunk_src_e[d]]
+        tl = dl_v[idx.chunk_title_s[d]:idx.chunk_title_e[d]]
+        bl = dl_v[idx.chunk_body_s[d]:idx.chunk_body_e[d]]
+        scores[d] = scores[d] + _token_bonus_for_doc(q_trim, sl, tl, bl)
+
+
+def _score_gram_if_new(idx, scores, q_seen, gram, wid, kind_filter, exclude_src, wg_ndocs, avg) -> void:
+    if q_seen.has(gram):
+        return
+    q_seen.set(gram, 1)
+    tid = idx.term_to_id.get(gram, -1)
+    if tid >= 0:
+        _add_term_bm25_wg(
+            idx=idx,
+            scores=mut(scores),
+            wid=wid,
+            kind_filter=kind_filter,
+            exclude_src=exclude_src,
+            wg_ndocs=wg_ndocs,
+            avg=avg,
+            tid=tid,
+        )
+
+
+def _score_wg_query(idx, wid, kind_filter, exclude_src, q_exp, q_trim) -> Vec[int]:
+    ndocs = len(idx.chunk_len)
+    scores = [0] * ndocs
+    if ndocs == 0 or wid < 0:
+        return scores
+    wg_ndocs = idx.wg_chunk_cnt[wid]
+    if wg_ndocs <= 0:
+        return scores
+    avg = idx.wg_avg_dl[wid]
+    if avg <= 0:
+        avg = 1
+    n = len(q_exp)
+    pos = 0
+    prev_s = -1
+    q_seen = map_str_int()
+    while pos < n:
+        b = int(q_exp[pos])
+        step = _utf8_step(q_exp, pos)
+        nxt = pos + step
+        if nxt > n:
+            break
+        if _is_sep_byte(b):
+            prev_s = -1
+            pos = nxt
+            continue
+        if prev_s >= 0:
+            _score_gram_if_new(
+                idx=idx,
+                scores=mut(scores),
+                q_seen=mut(q_seen),
+                gram=q_exp[prev_s:nxt],
+                wid=wid,
+                kind_filter=kind_filter,
+                exclude_src=exclude_src,
+                wg_ndocs=wg_ndocs,
+                avg=avg,
+            )
+        prev_s = pos
+        pos = nxt
+    _apply_exact_bonus(
+        idx=idx,
+        scores=mut(scores),
+        wid=wid,
+        kind_filter=kind_filter,
+        exclude_src=exclude_src,
+        q_trim=q_trim,
+    )
+    return scores
+
+
+def _select_top_k(scores, top_k) -> Vec[int]:
+    out = [-1] * top_k
+    top_sc = [0] * top_k
+    ndocs = len(scores)
+    for d in range(ndocs):
+        sc = scores[d]
+        if sc <= 0:
+            continue
+        if sc <= top_sc[top_k - 1]:
+            continue
+        pos = top_k - 1
+        while pos > 0 and sc > top_sc[pos - 1]:
+            top_sc[pos] = top_sc[pos - 1]
+            out[pos] = out[pos - 1]
+            pos = pos - 1
+        top_sc[pos] = sc
+        out[pos] = d
+    return out
+
+
+def _append_hit_json(sb, idx, did, score) -> void:
+    cid = idx.doc_view[idx.chunk_id_s[did]:idx.chunk_id_e[did]]
+    kstr = _int_to_kind(idx.chunk_kind[did])
+    src = idx.doc_view[idx.chunk_src_s[did]:idx.chunk_src_e[did]]
+    title = idx.doc_view[idx.chunk_title_s[did]:idx.chunk_title_e[did]]
+    upd = idx.doc_view[idx.chunk_upd_s[did]:idx.chunk_upd_e[did]]
+    body = idx.doc_view[idx.chunk_body_s[did]:idx.chunk_body_e[did]]
+    sb_push(mut(sb), "{\"id\":")
+    _sb_push_json_escaped(mut(sb), cid)
+    sb_push(mut(sb), ",\"kind\":")
+    _sb_push_json_escaped(mut(sb), kstr)
+    sb_push(mut(sb), ",\"source\":")
+    _sb_push_json_escaped(mut(sb), src)
+    sb_push(mut(sb), ",\"title\":")
+    _sb_push_json_escaped(mut(sb), title)
+    sb_push(mut(sb), ",\"updated_at\":")
+    _sb_push_json_escaped(mut(sb), upd)
+    sb_push(mut(sb), ",\"score_x100\":")
+    sb_push_int(mut(sb), score)
+    sb_push(mut(sb), ",\"body\":")
+    _sb_push_json_escaped(mut(sb), body)
+    sb_push(mut(sb), "}")
+
+
+def _extract_kv_line(body, prefix) -> str_view:
+    n = len(body)
+    plen = len(prefix)
+    pos = 0
+    while pos < n:
+        nl = str_find_from(body, "\n", pos)
+        le = nl if nl >= 0 else n
+        le = _trim_cr(body, pos, le)
+        if le - pos >= plen:
+            if body[pos:pos + plen] == prefix:
+                return str_trim(body[pos + plen:le])
+        if nl < 0:
+            break
+        pos = nl + 1
+    return ""
+
+
+def _extract_query_tail(body) -> str_view:
+    p = str_find(body, "QUERY:")
+    if p < 0:
+        return str_trim(body)
+    return str_trim(body[p + 6:len(body)])
+
+
+def rag_search_request_json(idx, body) -> String:
+    t0 = now_ns()
+    wg_key = _extract_kv_line(body, "WG:")
+    kind_s = _extract_kv_line(body, "KIND:")
+    exclude_src = _extract_kv_line(body, "EXCLUDE:")
+    topk_s = _extract_kv_line(body, "TOPK:")
+    top_k = str_try_parse_i64(topk_s, 5)
+    if top_k < 1:
+        top_k = 1
+    if top_k > 20:
+        top_k = 20
+    kind_filter = _kind_to_int(kind_s)
+    query_raw = _extract_query_tail(body)
+    q_low_s = _lower_ascii(query_raw)
+    q_low = q_low_s[0:len(q_low_s)]
+    q_trim = str_trim(q_low)
+
+    wid = idx.wg_to_id.get(wg_key, -1)
+    wg_chunks = idx.wg_chunk_cnt[wid] if wid >= 0 else 0
+    syn_sb = sb_new(128)
+    q_exp_s = _expand_query_syns(idx=idx, wg_key=wg_key, query_low=q_low, hit_syns_sb=mut(syn_sb))
+    q_exp = q_exp_s[0:len(q_exp_s)]
+
+    scores = _score_wg_query(
+        idx=idx,
+        wid=wid,
+        kind_filter=kind_filter,
+        exclude_src=exclude_src,
+        q_exp=q_exp,
+        q_trim=q_trim,
+    )
+    top_ids = _select_top_k(scores=scores, top_k=top_k)
+    rag_us = (now_ns() - t0) // 1000
+
+    sb = sb_new(4096)
+    sb_push(mut(sb), "{\"ok\":true,\"engine\":\"pa-ragd-zero-libc\",\"rag_us\":")
+    sb_push_int(mut(sb), rag_us)
+    sb_push(mut(sb), ",\"wg_chunks\":")
+    sb_push_int(mut(sb), wg_chunks)
+    sb_push(mut(sb), ",\"total_bigrams\":")
+    sb_push_int(mut(sb), len(idx.term_df))
+    sb_push(mut(sb), ",\"expanded_synonyms\":[")
+    sb_push(mut(sb), sb_view(syn_sb))
+    sb_push(mut(sb), "],\"hits\":[")
+    emitted = 0
+    for k in range(top_k):
+        did = top_ids[k]
+        if did < 0:
+            continue
+        if emitted > 0:
+            sb_push(mut(sb), ",")
+        _append_hit_json(sb=mut(sb), idx=idx, did=did, score=scores[did])
+        emitted = emitted + 1
+    sb_push(mut(sb), "]}")
+    return sb_to_str(sb)
+
+
+def _stats_json(idx, body) -> String:
+    wg_key = _extract_kv_line(body, "WG:")
+    wid = idx.wg_to_id.get(wg_key, -1) if len(wg_key) > 0 else -1
+    wg_c = idx.wg_chunk_cnt[wid] if wid >= 0 else 0
+    wg_s = idx.wg_session_cnt[wid] if wid >= 0 else 0
+    wg_d = idx.wg_doc_cnt[wid] if wid >= 0 else 0
+    wg_u = idx.wg_upload_cnt[wid] if wid >= 0 else 0
+    wg_cd = idx.wg_code_cnt[wid] if wid >= 0 else 0
+    syn_cnt = 0
+    for i in range(len(idx.syn_k_s)):
+        swg = idx.syn_view[idx.syn_wg_s[i]:idx.syn_wg_e[i]]
+        if len(wg_key) == 0 or swg == wg_key or swg == "*":
+            syn_cnt = syn_cnt + 1
+    sb = sb_new(512)
+    sb_push(mut(sb), "{\"ok\":true,\"engine\":\"pa-ragd-zero-libc\",\"wg_chunks\":")
+    sb_push_int(mut(sb), wg_c)
+    sb_push(mut(sb), ",\"session_chunks\":")
+    sb_push_int(mut(sb), wg_s)
+    sb_push(mut(sb), ",\"doc_chunks\":")
+    sb_push_int(mut(sb), wg_d)
+    sb_push(mut(sb), ",\"upload_chunks\":")
+    sb_push_int(mut(sb), wg_u)
+    sb_push(mut(sb), ",\"code_chunks\":")
+    sb_push_int(mut(sb), wg_cd)
+    sb_push(mut(sb), ",\"synonyms\":")
+    sb_push_int(mut(sb), syn_cnt)
+    sb_push(mut(sb), ",\"total_chunks\":")
+    sb_push_int(mut(sb), len(idx.chunk_len))
+    sb_push(mut(sb), ",\"total_bigrams\":")
+    sb_push_int(mut(sb), len(idx.term_df))
+    sb_push(mut(sb), ",\"workgroups\":")
+    sb_push_int(mut(sb), len(idx.wg_chunk_cnt))
+    sb_push(mut(sb), ",\"index_us\":")
+    sb_push_int(mut(sb), idx.index_us)
+    sb_push(mut(sb), "}")
+    return sb_to_str(sb)
+
+
+def _health_json(idx, start_ns, req_count, reloads) -> String:
+    uptime_ms = (now_ns() - start_ns) // 1000000
+    sb = sb_new(384)
+    sb_push(mut(sb), "{\"ok\":true,\"engine\":\"pa-ragd-zero-libc\",\"uptime_ms\":")
+    sb_push_int(mut(sb), uptime_ms)
+    sb_push(mut(sb), ",\"requests\":")
+    sb_push_int(mut(sb), req_count)
+    sb_push(mut(sb), ",\"reloads\":")
+    sb_push_int(mut(sb), reloads)
+    sb_push(mut(sb), ",\"index_us\":")
+    sb_push_int(mut(sb), idx.index_us)
+    sb_push(mut(sb), ",\"workgroups\":")
+    sb_push_int(mut(sb), len(idx.wg_chunk_cnt))
+    sb_push(mut(sb), ",\"chunks\":")
+    sb_push_int(mut(sb), len(idx.chunk_len))
+    sb_push(mut(sb), ",\"bigrams\":")
+    sb_push_int(mut(sb), len(idx.term_df))
+    sb_push(mut(sb), ",\"synonyms\":")
+    sb_push_int(mut(sb), len(idx.syn_k_s))
+    sb_push(mut(sb), "}")
+    return sb_to_str(sb)
+
+
+def _send_http(cfd, status_line, body) -> void:
+    sb = sb_new(len(body) + 192)
+    sb_push(mut(sb), "HTTP/1.1 ")
+    sb_push(mut(sb), status_line)
+    sb_push(mut(sb), "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ")
+    sb_push_int(mut(sb), len(body))
+    sb_push(mut(sb), "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    sb_push(mut(sb), body)
+    _ = net_write(cfd, as_bytes(sb_view(sb)))
+
+
+def _parse_content_length(hdr) -> int:
+    pos = str_find(hdr, "Content-Length:")
+    if pos < 0:
+        pos = str_find(hdr, "content-length:")
+    if pos < 0:
+        pos = str_find(hdr, "Content-length:")
+    if pos < 0:
+        return 0
+    vs = pos + 15
+    nl = str_find_from(hdr, "\r\n", vs)
+    ve = nl if nl >= 0 else len(hdr)
+    return str_try_parse_i64(str_trim(hdr[vs:ve]), 0)
+
+
+def _read_http_request(cfd) -> String:
+    first = net_read(cfd, 65536)
+    if len(first) == 0:
+        empty = sb_new(1)
+        return sb_to_str(empty)
+    sb = sb_new(len(first) + 1024)
+    sb_push(mut(sb), from_utf8(first))
+    cur = sb_view(sb)
+    sep = str_find(cur, "\r\n\r\n")
+    if sep >= 0:
+        clen = _parse_content_length(cur[0:sep])
+        need = sep + 4 + clen
+        if need > 1048576:
+            need = 1048576
+        while len(sb_view(sb)) < need:
+            more = net_read(cfd, need - len(sb_view(sb)))
+            if len(more) == 0:
+                break
+            sb_push(mut(sb), from_utf8(more))
+    return sb_to_str(sb)
+
+
+def _req_method(req) -> str_view:
+    sp = str_find(req, " ")
+    if sp <= 0:
+        return ""
+    return req[0:sp]
+
+
+def _req_path(req) -> str_view:
+    sp1 = str_find(req, " ")
+    if sp1 < 0:
+        return ""
+    sp2 = str_find_from(req, " ", sp1 + 1)
+    if sp2 <= sp1 + 1:
+        return ""
+    raw = req[sp1 + 1:sp2]
+    q = str_find(raw, "?")
+    if q >= 0:
+        return raw[0:q]
+    return raw
+
+
+def _req_body(req) -> str_view:
+    sep = str_find(req, "\r\n\r\n")
+    if sep < 0:
+        return ""
+    return req[sep + 4:len(req)]
+
+
+def _dispatch_request(cfd, req, idx, start_ns, req_count, reloads) -> int:
+    # Returns: 0 = normal, 1 = reload requested, 2 = shutdown requested
+    meth = _req_method(req)
+    path = _req_path(req)
+    body = _req_body(req)
+    if meth == "GET" and path == "/api/health":
+        res = _health_json(idx=idx, start_ns=start_ns, req_count=req_count, reloads=reloads)
+        _send_http(cfd=cfd, status_line="200 OK", body=res[0:len(res)])
+        return 0
+    if meth == "POST" and path == "/api/search":
+        res = rag_search_request_json(idx=idx, body=body)
+        _send_http(cfd=cfd, status_line="200 OK", body=res[0:len(res)])
+        return 0
+    if meth == "POST" and path == "/api/stats":
+        res = _stats_json(idx=idx, body=body)
+        _send_http(cfd=cfd, status_line="200 OK", body=res[0:len(res)])
+        return 0
+    if meth == "POST" and path == "/api/reload":
+        return 1
+    if meth == "POST" and path == "/api/shutdown":
+        _send_http(cfd=cfd, status_line="200 OK", body="{\"ok\":true,\"stopping\":true}")
+        return 2
+    _send_http(cfd=cfd, status_line="404 Not Found", body="{\"ok\":false,\"error\":\"not_found\"}")
+    return 0
+
+
+def main() -> int:
+    host = cli_get_opt("--host", "127.0.0.1")
+    port = str_try_parse_i64(cli_get_opt("--port", "18765"), 18765)
+    corpus_path = cli_get_opt("--corpus", "corpus_all.bin")
+    syn_path = cli_get_opt("--syns", "synonyms_all.tsv")
+
+    idx = rag_build_multi_index(corpus_path=corpus_path, syn_path=syn_path)
+    lfd = net_listen(host, port, 64)
+    if lfd < 0:
+        print("pa-ragd: failed to listen on", host, port)
+        return 1
+
+    start_ns = now_ns()
+    req_count = 0
+    reloads = 0
+    print("pa-ragd zero-libc listening on", host, port, "chunks:", len(idx.chunk_len), "bigrams:", len(idx.term_df), "in", idx.index_us, "us")
+
+    while True:
+        cfd = net_accept(lfd)
+        if cfd < 0:
+            continue
+        req_count = req_count + 1
+        req_s = _read_http_request(cfd)
+        if len(req_s) == 0:
+            net_close(cfd)
+            continue
+        act = _dispatch_request(
+            cfd=cfd,
+            req=req_s[0:len(req_s)],
+            idx=idx,
+            start_ns=start_ns,
+            req_count=req_count,
+            reloads=reloads,
+        )
+        if act == 1:
+            _release_mmaps(idx)
+            idx = rag_build_multi_index(corpus_path=corpus_path, syn_path=syn_path)
+            reloads = reloads + 1
+            res = _health_json(idx=idx, start_ns=start_ns, req_count=req_count, reloads=reloads)
+            _send_http(cfd=cfd, status_line="200 OK", body=res[0:len(res)])
+        net_close(cfd)
+        if act == 2:
+            break
+
+    _release_mmaps(idx)
+    net_close(lfd)
+    return 0
